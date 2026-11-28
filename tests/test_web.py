@@ -4,8 +4,10 @@
 """
 
 import json
+import os
 import sys
 import tempfile
+from dataclasses import fields as dataclass_fields
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -16,10 +18,12 @@ STUB_ROOT = PROJECT_ROOT / "tests" / "stub"
 if str(STUB_ROOT) not in sys.path:
     sys.path.insert(0, str(STUB_ROOT))
 
+from core.config import AppConfig
 from core.web.cache import cleanup_cache, summarize_cache
 from core.web.spec import (
     ALL_FIELDS,
     FIELD_MAP,
+    GROUPS,
     apply_defaults,
     mask_tail,
     public_values,
@@ -29,12 +33,21 @@ from core.web.spec import (
 
 
 def test_spec_matches_schema():
-    print(">>> [测试 1] 页面字段规格与 _conf_schema.json 一致...")
+    print(">>> [测试 1] 页面字段规格 / _conf_schema.json / config.example.json / AppConfig 一致...")
     schema = json.loads((PROJECT_ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
+    example = json.loads((PROJECT_ROOT / "config.example.json").read_text(encoding="utf-8"))
+    cfg_keys = {f.name for f in dataclass_fields(AppConfig)}
     spec_keys = set(FIELD_MAP)
     assert spec_keys == set(schema), (
         f"页面与 schema 漂移：缺少 {sorted(set(schema) - spec_keys)}，多余 {sorted(spec_keys - set(schema))}"
     )
+    assert set(example) == set(schema), (
+        f"config.example.json 与 schema 漂移：缺少 {sorted(set(schema) - set(example))}，多余 {sorted(set(example) - set(schema))}"
+    )
+    assert cfg_keys == set(schema), (
+        f"AppConfig 与 schema 漂移：缺少 {sorted(set(schema) - cfg_keys)}，多余 {sorted(cfg_keys - set(schema))}"
+    )
+    default_cfg = AppConfig()
     for key, item in schema.items():
         field = FIELD_MAP[key]
         expected_kind = {
@@ -53,9 +66,27 @@ def test_spec_matches_schema():
         if field.kind == "select":
             spec_options = [value for value, _ in field.options]
             assert set(spec_options) == set(item.get("options") or []), f"{key} 选项不一致"
-        if field.kind in ("bool", "int", "string", "text"):
+        if field.kind in ("bool", "int", "string", "text", "select"):
             assert field.default == item.get("default"), f"{key} 默认值不一致: {field.default} vs {item.get('default')}"
-    print(f"  -> {len(spec_keys)} 个字段全部对齐")
+        assert getattr(default_cfg, key) == item.get("default"), f"{key} AppConfig 默认值不一致"
+        assert example[key] == item.get("default"), f"{key} config.example.json 默认值不一致"
+
+    # 校验 4 个新字段的分组与约束
+    group_map = {g.id: {f.key: f for f in g.fields} for g in GROUPS}
+    assert "delivery_style" in group_map["interaction"]
+    assert group_map["interaction"]["delivery_style"].options == (
+        ("tool", "客观结构化报告"),
+        ("persona", "跟随主模型人设"),
+        ("brief", "极简要点速览"),
+    )
+    assert "send_keyframe_image" in group_map["interaction"]
+    assert group_map["interaction"]["send_keyframe_image"].default is False
+    assert "hybrid_visual_enabled" in group_map["evidence"]
+    assert group_map["evidence"]["hybrid_visual_enabled"].default is True
+    assert "video_cache_ttl_minutes" in group_map["cache"]
+    ttl_field = group_map["cache"]["video_cache_ttl_minutes"]
+    assert (ttl_field.default, ttl_field.min_value, ttl_field.max_value, ttl_field.unit) == (30, 0, 1440, "分钟")
+    print(f"  -> {len(spec_keys)} 个字段在 4 处定义全部对齐")
 
 
 def test_validation():
@@ -86,7 +117,30 @@ def test_validation():
 
     values, errors = validate_values({"ack_template": "  "})
     assert errors and "ack_template" not in values, "空白模板应被拒绝"
-    print("  -> 未知键/越界/枚举/密钥保留与清除均正确")
+
+    # 4 个新字段校验
+    values, errors = validate_values({"delivery_style": "persona"}, {"delivery_style": "tool"})
+    assert not errors and values == {"delivery_style": "persona"}
+    values, errors = validate_values({"delivery_style": "brief"}, {"delivery_style": "tool"})
+    assert not errors and values == {"delivery_style": "brief"}
+    values, errors = validate_values({"delivery_style": "unknown"})
+    assert errors and not values, "非法交付风格应被拒绝"
+
+    values, errors = validate_values({"hybrid_visual_enabled": "false"}, {"hybrid_visual_enabled": True})
+    assert not errors and values == {"hybrid_visual_enabled": False}
+
+    values, errors = validate_values({"send_keyframe_image": "true"}, {"send_keyframe_image": False})
+    assert not errors and values == {"send_keyframe_image": True}
+
+    values, errors = validate_values({"video_cache_ttl_minutes": 0}, {"video_cache_ttl_minutes": 30})
+    assert not errors and values == {"video_cache_ttl_minutes": 0}
+    values, errors = validate_values({"video_cache_ttl_minutes": 1440}, {"video_cache_ttl_minutes": 30})
+    assert not errors and values == {"video_cache_ttl_minutes": 1440}
+    values, errors = validate_values({"video_cache_ttl_minutes": -1})
+    assert errors and not values, "负缓存时长应被拒绝"
+    values, errors = validate_values({"video_cache_ttl_minutes": 1441})
+    assert errors and not values, "超上限缓存时长应被拒绝"
+    print("  -> 未知键/越界/枚举/密钥保留与清除/新字段校验均正确")
 
 
 def test_public_values_and_defaults():
@@ -164,6 +218,84 @@ def test_spec_payload_shape():
     print(f"  -> {len(payload)} 组 / {len(keys)} 字段")
 
 
+def test_app_config_load_and_respect_empty():
+    print(">>> [测试 6] AppConfig.load 新字段与 respect_empty_keys 语义...")
+    saved_env = {k: os.environ.get(k) for k in ("VISION_PROVIDER_ID", "MIMO_API_KEY")}
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "config.json").write_text(
+                json.dumps(
+                    {
+                        "vision_provider_id": "file/vision",
+                        "mimo_api_key": "sk-file",
+                        "delivery_style": "brief",
+                        "hybrid_visual_enabled": False,
+                        "video_cache_ttl_minutes": 45,
+                        "send_keyframe_image": True,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.environ["VISION_PROVIDER_ID"] = "env/vision"
+            os.environ["MIMO_API_KEY"] = "sk-env"
+
+            # (a) 未触碰的空串仍回退到环境变量 / config.json
+            cfg = AppConfig.load(
+                root,
+                {"vision_provider_id": "", "mimo_api_key": ""},
+            )
+            assert cfg.vision_provider_id == "env/vision"
+            assert cfg.mimo_api_key == "sk-env"
+            assert cfg.delivery_style == "brief"
+            assert cfg.hybrid_visual_enabled is False
+            assert cfg.video_cache_ttl_minutes == 45
+            assert cfg.send_keyframe_image is True
+
+            # (b) respect_empty_keys 命中且键在 astrbot_config 中时，显式清空覆盖 env 与 config.json
+            cfg_cleared = AppConfig.load(
+                root,
+                {"vision_provider_id": "", "mimo_api_key": ""},
+                respect_empty_keys={"vision_provider_id", "mimo_api_key"},
+            )
+            assert cfg_cleared.vision_provider_id == ""
+            assert cfg_cleared.mimo_api_key == ""
+
+            # (c) 键在 respect_empty_keys 中但未出现在 astrbot_config 时，不强行清空
+            cfg_partial = AppConfig.load(
+                root,
+                {"vision_provider_id": ""},
+                respect_empty_keys={"vision_provider_id", "mimo_api_key"},
+            )
+            assert cfg_partial.vision_provider_id == ""
+            assert cfg_partial.mimo_api_key == "sk-env"
+
+            # (d) 无 env 时，未触碰 "" 回退到 config.json；respect_empty_keys 可显式清空 config.json 值
+            os.environ.pop("VISION_PROVIDER_ID", None)
+            os.environ.pop("MIMO_API_KEY", None)
+            cfg_file = AppConfig.load(root, {"vision_provider_id": "", "mimo_api_key": ""})
+            assert cfg_file.vision_provider_id == "file/vision"
+            assert cfg_file.mimo_api_key == "sk-file"
+            cfg_file_cleared = AppConfig.load(
+                root,
+                {"vision_provider_id": "", "mimo_api_key": ""},
+                respect_empty_keys={"vision_provider_id", "mimo_api_key"},
+            )
+            assert cfg_file_cleared.vision_provider_id == ""
+            assert cfg_file_cleared.mimo_api_key == ""
+
+            # (e) 非法 delivery_style 安全回退 tool
+            cfg_bad_style = AppConfig.load(root, {"delivery_style": "invalid"})
+            assert cfg_bad_style.delivery_style == "tool"
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    print("  -> 默认回退 / respect_empty_keys 显式清空 / 新字段解析均正确")
+
+
 def run_all_tests():
     print("=" * 52)
     print("开始执行可视化设置页后端离线验证...")
@@ -173,6 +305,7 @@ def run_all_tests():
     test_public_values_and_defaults()
     test_cache_summary_and_cleanup()
     test_spec_payload_shape()
+    test_app_config_load_and_respect_empty()
     print("=" * 52)
     print("[PASS] Web settings tests passed successfully!")
     print("=" * 52)

@@ -61,11 +61,14 @@ from core.perception.evidence import (
 from core.perception.prompt_builder import (
     EvidenceBundle,
     GAMEPLAY_EXTRACTOR_SYSTEM_PROMPT,
+    HYBRID_EXTRACTOR_SYSTEM_PROMPT,
     SheetInfo,
     build_analysis_input,
+    build_delivery_instruction,
     fallback_image_indices,
     pick_system_prompt,
 )
+from core.perception.session_store import SessionStore
 
 
 def _ba_meta() -> RawVideoMeta:
@@ -369,6 +372,129 @@ def test_evidence_regressions():
     print("  -> HUD 配置生效、降级保 HUD、竖屏/缓存/长字幕/分P/误判均正常")
 
 
+def test_hybrid_prompt_pages_and_delivery():
+    print(">>> [测试 9] HYBRID 提示词、分P目录、顶部用户提问与交付风格...")
+    pages = [{"page": i, "part": f"章节{i}", "duration": 60 * i} for i in range(1, 19)]
+    meta = RawVideoMeta(
+        bvid="BV1HybridTest",
+        aid=10,
+        cid=20,
+        title="手机影像与跑分全面评测",
+        desc="多P评测视频",
+        up_name="数码频道",
+        up_uid=55,
+        duration=300,
+        pubdate=0,
+        page=2,
+        page_count=18,
+        tname="科技",
+        tags=["评测", "对比"],
+        cover_url="https://i0.hdslb.com/bfs/archive/test.jpg",
+        pages=pages,
+    )
+    bundle = CleanedVideoBundle(
+        meta=meta,
+        clean_desc="多P评测视频",
+        timestamps_outline=[],
+        subtitles=[CleanedSubtitleParagraph(0.0, 10.0, "先看外观与屏幕参数")],
+        pinned_comment=None,
+        curated_comments=[],
+        high_energy_points=[],
+    )
+    hybrid_plan = GatingPlan(
+        mode=ProcessingMode.HYBRID,
+        reason="hybrid",
+        need_frames=True,
+        target_frame_count=6,
+        system_prompt_type="hybrid_outline",
+        prefer_videoshot=True,
+        anchor_timestamps=[150.0],
+    )
+    assert pick_system_prompt(hybrid_plan) == HYBRID_EXTRACTOR_SYSTEM_PROMPT
+
+    prompt = build_analysis_input(bundle, hybrid_plan, question="02:30 的跑分表格是多少分？")
+    assert "分P目录：" in prompt
+    assert "P2[当前] 章节2" in prompt
+    assert "仅展示前 15 P" in prompt and "P16" not in prompt
+    top_q_idx = prompt.find("【用户重点提问】")
+    sub_idx = prompt.find("【台词/字幕摘录】")
+    bottom_q_idx = prompt.find("【定向解答需求】")
+    assert 0 < top_q_idx < sub_idx < bottom_q_idx, (top_q_idx, sub_idx, bottom_q_idx)
+
+    tool_msg = build_delivery_instruction(
+        "tool", meta.title, "## 📌 核心概览\n测试摘要",
+        question="02:30 跑分多少？", has_uncertain=True, has_frames=True, has_transcript=True,
+    )
+    assert "客观结构化分析报告" in tool_msg
+    assert "bilibili_frame" in tool_msg and "bilibili_transcript" in tool_msg
+
+    persona_msg = build_delivery_instruction(
+        "persona", meta.title, "## 📌 核心概览\n测试摘要",
+        has_uncertain=True, has_frames=False, has_transcript=False,
+    )
+    assert "人设" in persona_msg and "bilibili_frame" in persona_msg
+
+    brief_msg = build_delivery_instruction("brief", meta.title, "## 📌 核心概览\n测试摘要")
+    assert "3~5" in brief_msg or "极简" in brief_msg
+    print("  -> HYBRID 提示词、15P 目录截断、顶部提问与 3 种交付指令均通过")
+
+
+def test_session_store_multi_video_and_followup():
+    print(">>> [测试 10] 会话多视频记忆（上限5）、精准追问与跨视频对比...")
+    store = SessionStore(ttl_seconds=1800, max_entries=10, max_per_session=5)
+    umo = "group:12345"
+
+    for i in range(1, 7):
+        meta = RawVideoMeta(
+            bvid=f"BV1TestVideo{i}",
+            aid=i,
+            cid=100 + i,
+            title=f"视频标题{i}",
+            desc="",
+            up_name=f"UP主{i}",
+            up_uid=i,
+            duration=120,
+            pubdate=0,
+        )
+        bundle = CleanedVideoBundle(
+            meta=meta,
+            clean_desc="",
+            timestamps_outline=[],
+            subtitles=[],
+            pinned_comment=RawComment(uname=f"UP主{i}", content=f"第{i}个视频置顶说明", like=10, pinned=True),
+            curated_comments=[],
+            high_energy_points=[],
+        )
+        store.put(umo, bundle, f"这是第 {i} 个视频的摘要内容")
+
+    videos = store.list_session_videos(umo)
+    assert len(videos) == 5, f"预期保留最新 5 条，实际 {len(videos)}"
+    assert videos[0].bundle.meta.bvid == "BV1TestVideo6"
+    assert videos[-1].bundle.meta.bvid == "BV1TestVideo2"
+    assert store.get(umo).bundle.meta.bvid == "BV1TestVideo6"
+    assert store.get(umo, "BV1TestVideo3").bundle.meta.bvid == "BV1TestVideo3"
+    assert store.get(umo, "BV1TestVideo1") is None
+
+    # 裸“多少”不应误触发追问
+    assert not store.is_followup_message(umo, "今天气温多少度？"), "裸“多少”不应触发追问"
+    assert not store.is_followup_message(umo, "这件衣服多少钱"), "裸“多少”不应触发追问"
+    assert store.is_followup_message(umo, "这两个视频对比哪个好？"), "对比关键词应触发追问"
+    assert store.is_followup_message(umo, "上一个和这个有什么区别"), "对比关键词应触发追问"
+
+    # 对比追问同时注入最新两个视频的摘要 + 工具提示
+    cmp_prompt = store.build_followup_prompt(umo, "上一个和这个对比哪个好？")
+    assert cmp_prompt is not None
+    assert "第 5 个视频的摘要内容" in cmp_prompt and "第 6 个视频的摘要内容" in cmp_prompt
+    assert "bilibili_frame" in cmp_prompt and "bilibili_transcript" in cmp_prompt
+
+    # 指定 UP 主追问命中对应视频
+    targeted_prompt = store.build_followup_prompt(umo, "UP主3刚才那个视频讲了什么？")
+    assert targeted_prompt is not None and "第 3 个视频的摘要内容" in targeted_prompt
+    assert "bilibili_frame" in targeted_prompt and "bilibili_transcript" in targeted_prompt
+    assert len(store.list_recent(limit=10)) == 5
+    print("  -> 会话 5 视频窗口、去误触追问、双视频对比与定向匹配全部通过")
+
+
 def run_all_tests():
     print("=" * 52)
     print("开始执行画面证据 / 字幕可信度 / 文字轴离线验证...")
@@ -381,6 +507,8 @@ def run_all_tests():
     test_gameplay_detection()
     test_sheet_and_prompt()
     test_evidence_regressions()
+    test_hybrid_prompt_pages_and_delivery()
+    test_session_store_multi_video_and_followup()
     print("=" * 52)
     print("[PASS] All perception tests passed successfully!")
     print("=" * 52)

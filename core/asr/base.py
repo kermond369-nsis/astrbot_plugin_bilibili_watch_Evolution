@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass
 class ASRResult:
-    text: str                       # 转录得到的纯文本
-    duration_seconds: float = 0.0   # 音频时长
-    language: str = "auto"          # 检测或使用的语种
+    text: str                                                               # 转录得到的纯文本
+    duration_seconds: float = 0.0                                           # 音频时长
+    language: str = "auto"                                                  # 检测或使用的语种
     raw_response: dict | None = None
+    segments: list[tuple[float, float, str]] = field(default_factory=list)  # 真实时间戳分句 [(start, end, text)]
 
 
 class BaseASREngine(ABC):

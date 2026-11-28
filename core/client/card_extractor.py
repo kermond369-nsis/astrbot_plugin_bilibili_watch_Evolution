@@ -13,9 +13,55 @@ import json
 import re
 from typing import Any
 
-from core.client.bili_client import B23_RE, BV_RE
+from core.client.bili_client import AV_RE, B23_RE, BV_RE, extract_page_number, with_page
 
 JSON_URL_KEYS = ("jumpUrl", "url", "actionData", "link", "qqdocurl", "meta")
+BILI_URL_RE = re.compile(
+    r"https?://(?:(?:www|m)\.)?(?:bilibili\.com|b23\.tv)/[^\s\"'<>\\)]+",
+    re.IGNORECASE,
+)
+
+
+def _extract_bili_ref_from_text(text: str) -> str | None:
+    """从文本或原始 JSON/XML 片段中提取 B 站视频引用，并保留 ?p=N 分 P 参数。"""
+    if not text:
+        return None
+    normalized = text.replace("\\/", "/")
+    if "b23.tv" not in normalized and "bilibili.com" not in normalized:
+        return None
+
+    # 优先匹配完整的 B 站 URL，避免从同一段 JSON/XML 里的无关字段误摘 ?p=
+    first_b23: str | None = None
+    for url_match in BILI_URL_RE.finditer(normalized):
+        url = url_match.group(0)
+        page = extract_page_number(url)
+        bv = BV_RE.search(url)
+        if bv:
+            return with_page(bv.group(0), page)
+        if "bilibili.com" in url.lower():
+            av = AV_RE.search(url)
+            if av:
+                return with_page(f"av{av.group(1)}", page)
+        if first_b23 is None:
+            b23 = B23_RE.search(url)
+            if b23:
+                first_b23 = with_page(b23.group(0), page)
+    if first_b23:
+        return first_b23
+
+    # 兜底：无 scheme 的局部文本（如 www.bilibili.com/video/BV...?p=2）
+    page = extract_page_number(normalized)
+    bv = BV_RE.search(normalized)
+    if bv:
+        return with_page(bv.group(0), page)
+    b23 = B23_RE.search(normalized)
+    if b23:
+        return with_page(b23.group(0), page)
+    if "bilibili.com" in normalized.lower():
+        av = AV_RE.search(normalized)
+        if av:
+            return with_page(f"av{av.group(1)}", page)
+    return None
 
 
 def extract_bilibili_card_url(event: Any) -> str | None:
@@ -42,7 +88,8 @@ def extract_bilibili_card_url(event: Any) -> str | None:
     for comp in message_chain:
         chain = getattr(comp, "chain", None)
         if chain:
-            for sub_comp in getattr(chain, "chain", []) or []:
+            sub_comps = chain if isinstance(chain, list) else (getattr(chain, "chain", []) or [])
+            for sub_comp in sub_comps:
                 url = _scan_component(sub_comp)
                 if url:
                     return url
@@ -53,10 +100,10 @@ def extract_bilibili_card_url(event: Any) -> str | None:
         url = _search_dict_for_bili_url(raw)
         if url:
             return url
-    elif isinstance(raw, str) and ("b23.tv" in raw or "bilibili.com" in raw):
-        match = BV_RE.search(raw) or B23_RE.search(raw)
-        if match:
-            return match.group(0)
+    elif isinstance(raw, str):
+        url = _extract_bili_ref_from_text(raw)
+        if url:
+            return url
 
     return None
 
@@ -78,16 +125,15 @@ def _scan_component(comp: Any) -> str | None:
                     return url
             except Exception:
                 pass
-            match = BV_RE.search(data) or B23_RE.search(data)
-            if match:
-                return match.group(0)
+            url = _extract_bili_ref_from_text(data)
+            if url:
+                return url
 
     # 检查 Xml 或 Plain 里的文本
     text = getattr(comp, "text", "") or ""
-    if "b23.tv" in text or "bilibili.com" in text:
-        match = BV_RE.search(text) or B23_RE.search(text)
-        if match:
-            return match.group(0)
+    url = _extract_bili_ref_from_text(text)
+    if url:
+        return url
 
     return None
 
@@ -97,10 +143,9 @@ def _search_dict_for_bili_url(node: Any) -> str | None:
     if isinstance(node, dict):
         for k, v in node.items():
             if isinstance(v, str):
-                if "b23.tv" in v or "bilibili.com" in v:
-                    match = BV_RE.search(v) or B23_RE.search(v)
-                    if match:
-                        return match.group(0)
+                url = _extract_bili_ref_from_text(v)
+                if url:
+                    return url
             elif isinstance(v, (dict, list)):
                 res = _search_dict_for_bili_url(v)
                 if res:

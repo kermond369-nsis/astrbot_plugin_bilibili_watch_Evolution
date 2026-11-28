@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import re
+import urllib.parse
 from dataclasses import dataclass
 from typing import Any
 
@@ -69,7 +70,7 @@ def fetch_up_profile(client: BiliClient, uid: int) -> UpProfile:
             "pn": 1,
             "order": "pubdate",
         })
-        url_arc = f"https://api.bilibili.com/x/space/wbi/arc/search?{params}"
+        url_arc = f"https://api.bilibili.com/x/space/wbi/arc/search?{urllib.parse.urlencode(params)}"
         arc_payload = client.get_json(url_arc, headers={"Referer": f"https://space.bilibili.com/{uid}"})
         arc_data = arc_payload.get("data") or {}
         vlist = (arc_data.get("list") or {}).get("vlist") or []

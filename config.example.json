@@ -20,5 +20,9 @@
   "frame_budget_cap": 36,
   "hud_sheet_max": 6,
   "keep_frame_dirs": 6,
-  "transcript_ttl_hours": 72
+  "transcript_ttl_hours": 72,
+  "delivery_style": "tool",
+  "hybrid_visual_enabled": true,
+  "video_cache_ttl_minutes": 30,
+  "send_keyframe_image": false
 }

@@ -37,9 +37,11 @@ class AppConfig:
     gameplay_mode: str = "auto"
 
     # 画面证据
+    hybrid_visual_enabled: bool = True  # 图文混合轻量看图
     frame_budget_cap: int = 36       # 场景联表最多多少帧
     hud_sheet_max: int = 6           # 操作栏时间带最多几张
     keep_frame_dirs: int = 6         # 保留最近多少个视频的帧缓存
+    video_cache_ttl_minutes: int = 30  # 视频分析报告缓存分钟数（0=禁用）
     transcript_ttl_hours: int = 72   # 字幕/ASR 原文缓存保留小时数
 
     # FFmpeg 路径
@@ -50,19 +52,28 @@ class AppConfig:
     quota_exempt_admins: bool = True
     cooldown_seconds: int = 15
 
-    # 交互文案
+    # 交互文案与交付
+    delivery_style: str = "tool"     # "tool" | "persona" | "brief"
+    send_keyframe_image: bool = False  # 回复时是否自动附带关键帧图
     ack_enabled: bool = True
     ack_template: str = "我去看看这个视频，稍等一下～"
     wait_notice_enabled: bool = True
 
     @classmethod
-    def load(cls, plugin_dir: Path, astrbot_config: dict[str, Any] | None = None) -> AppConfig:
+    def load(
+        cls,
+        plugin_dir: Path,
+        astrbot_config: dict[str, Any] | None = None,
+        respect_empty_keys: set[str] | None = None,
+    ) -> AppConfig:
         """多层级自适应加载配置：
 
         1. 基础默认值
         2. 读取本地/Docker挂载的 config.json (如果存在)
         3. 读取环境变量
         4. 读取 AstrBot WebUI 传入的动态配置 (最高优先级)
+           - 默认忽略 astrbot_config 中的 ""，避免初始 schema 空默认值遮蔽 env/config.json；
+           - 若某键位于 respect_empty_keys 且存在于 astrbot_config 中，即使值为 "" 也生效（支持显式清空）。
         """
         data: dict[str, Any] = {}
 
@@ -90,10 +101,20 @@ class AppConfig:
                 data[conf_key] = val.strip()
 
         # 3. AstrBot WebUI 配置面板覆盖 (最高优先级)
+        respect_empty = set(respect_empty_keys) if respect_empty_keys else set()
         if astrbot_config and isinstance(astrbot_config, dict):
             for k, v in astrbot_config.items():
-                if v is not None and v != "":
+                if v is None:
+                    continue
+                if v != "" or k in respect_empty:
                     data[k] = v
+
+        raw_delivery_style = str(data.get("delivery_style") or "tool").strip().lower()
+        delivery_style = (
+            raw_delivery_style
+            if raw_delivery_style in ("tool", "persona", "brief")
+            else "tool"
+        )
 
         # 组装强类型对象
         return cls(
@@ -108,14 +129,18 @@ class AppConfig:
             asr_chunk_seconds=int(data.get("asr_chunk_seconds", 300)),
             vision_provider_id=str(data.get("vision_provider_id", "")).strip(),
             gameplay_mode=str(data.get("gameplay_mode", "auto")).strip().lower(),
+            hybrid_visual_enabled=bool(data.get("hybrid_visual_enabled", True)),
             frame_budget_cap=int(data.get("frame_budget_cap", 36)),
             hud_sheet_max=int(data.get("hud_sheet_max", 6)),
             keep_frame_dirs=int(data.get("keep_frame_dirs", 6)),
+            video_cache_ttl_minutes=max(0, int(data.get("video_cache_ttl_minutes", 30))),
             transcript_ttl_hours=int(data.get("transcript_ttl_hours", 72)),
             ffmpeg_path=str(data.get("ffmpeg_path", "")).strip(),
             user_daily_quota=int(data.get("user_daily_quota", 20)),
             quota_exempt_admins=bool(data.get("quota_exempt_admins", True)),
             cooldown_seconds=int(data.get("cooldown_seconds", 15)),
+            delivery_style=delivery_style,
+            send_keyframe_image=bool(data.get("send_keyframe_image", False)),
             ack_enabled=bool(data.get("ack_enabled", True)),
             ack_template=str(data.get("ack_template", "我去看看这个视频，稍等一下～")),
             wait_notice_enabled=bool(data.get("wait_notice_enabled", True)),

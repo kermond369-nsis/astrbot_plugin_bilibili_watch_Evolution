@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import re
+from typing import Sequence
 
 from core.models import RawSubtitleItem
 
@@ -20,8 +21,15 @@ ASR_HALLUCINATIONS = (
     "thank you for watching", "subtitles by", "please subscribe",
 )
 
-# 二次元/常见二游术语纠偏字典 (常见 ASR 误识别替换)
-ANIME_GLOSSARY_REPLACEMENTS = [
+# 蔚蓝档案领域触发词（用于避免非 BA 视频被误替换“大招充能”等专有词）
+BA_DOMAIN_CUES = (
+    "蔚蓝档案", "碧蓝档案", "blue archive", "ブルアカ",
+    "总力战", "大决战", "制约解除", "赛特", "沙勒",
+    "sensei", "阿罗娜", "爱丽丝",
+)
+
+# 蔚蓝档案/BA 术语纠偏字典 (常见 ASR 误识别替换)
+BA_GLOSSARY_REPLACEMENTS = [
     (re.compile(r"神色[，,。\s]*先森", re.IGNORECASE), "Sensei"),
     (re.compile(r"(?:邻占|临占|遴战|邻战)", re.IGNORECASE), "临战"),
     (re.compile(r"总力赞", re.IGNORECASE), "总力战"),
@@ -31,9 +39,24 @@ ANIME_GLOSSARY_REPLACEMENTS = [
     (re.compile(r"白子[·\s]*带扣", re.IGNORECASE), "白子（骑行）"),
 ]
 
+# 向后兼容别名
+ANIME_GLOSSARY_REPLACEMENTS = BA_GLOSSARY_REPLACEMENTS
 
-def clean_asr_transcript(text: str) -> str:
-    """清洗 ASR 原始文本：幻觉过滤、复读抑制、术语纠偏。"""
+
+def _should_apply_ba_glossary(domain_hints: str) -> bool:
+    """当 domain_hints 为空（兼容旧单参调用）或命中 BA 线索时启用 BA 术语表。"""
+    if not domain_hints:
+        return True
+    lowered = domain_hints.lower()
+    return any(cue in lowered for cue in BA_DOMAIN_CUES)
+
+
+def clean_asr_transcript(
+    text: str,
+    domain_hints: str = "",
+    custom_glossary: dict[str, str] | None = None,
+) -> str:
+    """清洗 ASR 原始文本：幻觉过滤、复读抑制、按领域术语纠偏。"""
     if not text:
         return ""
 
@@ -41,24 +64,36 @@ def clean_asr_transcript(text: str) -> str:
 
     # 1. 过滤幻觉词
     for hal in ASR_HALLUCINATIONS:
-        cleaned = cleaned.replace(hal, "")
+        cleaned = re.sub(re.escape(hal), "", cleaned, flags=re.IGNORECASE)
 
     # 2. 抑制重复字符/词语死循环 (如 "啊啊啊啊啊啊..." 或 "对对对对对对...")
     cleaned = re.sub(r"(.)\1{5,}", r"\1\1", cleaned)
     cleaned = re.sub(r"(.{2,4})\1{4,}", r"\1\1", cleaned)
 
-    # 3. 术语纠偏
-    for pattern, replacement in ANIME_GLOSSARY_REPLACEMENTS:
-        cleaned = pattern.sub(replacement, cleaned)
+    # 3. 领域术语纠偏（非 BA 视频跳过 BA 专用替换）
+    if _should_apply_ba_glossary(domain_hints):
+        for pattern, replacement in BA_GLOSSARY_REPLACEMENTS:
+            cleaned = pattern.sub(replacement, cleaned)
+
+    # 4. 自定义术语替换表
+    if custom_glossary:
+        for src, dst in custom_glossary.items():
+            if src:
+                cleaned = cleaned.replace(str(src), str(dst))
 
     return cleaned.strip()
 
 
 def convert_asr_text_to_subtitles(
-    asr_text: str, total_duration: float
+    asr_text: str,
+    total_duration: float,
+    domain_hints: str = "",
+    custom_glossary: dict[str, str] | None = None,
 ) -> list[RawSubtitleItem]:
     """将整段 ASR 文本（带标点）根据标点断句，并平摊近似时间戳为 RawSubtitleItem。"""
-    clean_text = clean_asr_transcript(asr_text)
+    clean_text = clean_asr_transcript(
+        asr_text, domain_hints=domain_hints, custom_glossary=custom_glossary
+    )
     if not clean_text:
         return []
 
@@ -98,4 +133,39 @@ def convert_asr_text_to_subtitles(
         )
         current_time = end_time
 
+    return items
+
+
+def convert_asr_segments_to_subtitles(
+    segments: Sequence[tuple[float, float, str]],
+    offset: float = 0.0,
+    domain_hints: str = "",
+    custom_glossary: dict[str, str] | None = None,
+) -> list[RawSubtitleItem]:
+    """将带真实起止时间戳的 ASR segments 清洗并转换为 RawSubtitleItem，保留精确时间点。"""
+    if not segments:
+        return []
+
+    base_offset = float(offset or 0.0)
+    items: list[RawSubtitleItem] = []
+
+    for seg in segments:
+        if not isinstance(seg, (tuple, list)) or len(seg) < 3:
+            continue
+        raw_start, raw_end, raw_text = seg[0], seg[1], seg[2]
+        cleaned = clean_asr_transcript(
+            str(raw_text or ""),
+            domain_hints=domain_hints,
+            custom_glossary=custom_glossary,
+        )
+        if not cleaned:
+            continue
+        try:
+            start = round(max(0.0, float(raw_start) + base_offset), 2)
+            end = round(max(start, float(raw_end) + base_offset), 2)
+        except (TypeError, ValueError):
+            continue
+        items.append(RawSubtitleItem(start=start, end=end, content=cleaned))
+
+    items.sort(key=lambda item: (item.start, item.end))
     return items

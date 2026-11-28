@@ -5,6 +5,7 @@
 
 import asyncio
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -119,17 +120,24 @@ async def run_async() -> None:
         plugin._session_store.put(
             "aiocqhttp:GroupMessage:1", bundle(), "digest", frame_paths=["/tmp/a.jpg"]
         )
-        api = PluginWebAPI(plugin, root, data, "astrbot_plugin_bilibili_watch", "1.1.6")
+        api = PluginWebAPI(plugin, root, data, "astrbot_plugin_bilibili_watch", "1.2.0")
 
         print(">>> [测试 1] 状态 / 设置 / 最近观看 / 诊断...")
         status = await api.get_status()
-        assert status["version"] == "1.1.6"
+        assert status["version"] == "1.2.0"
         assert status["cache"]["total_bytes"] >= 130
         assert status["login"]["logged_in"] is False
+        assert status["delivery_style"] == "tool"
+        assert status["hybrid_visual_enabled"] is True
+        assert status["video_cache_ttl_minutes"] == 30
 
         settings = await api.get_settings()
         assert len(settings["groups"]) == 6
-        assert len(settings["values"]) >= 15
+        assert len(settings["values"]) >= 20
+        assert settings["values"]["delivery_style"] == "tool"
+        assert settings["values"]["hybrid_visual_enabled"] is True
+        assert settings["values"]["video_cache_ttl_minutes"] == 30
+        assert settings["values"]["send_keyframe_image"] is False
         assert "mimo_api_key" not in settings["values"]
 
         videos = await api.get_videos()
@@ -141,7 +149,17 @@ async def run_async() -> None:
         print("  -> 状态/分组/最近观看/诊断正常")
 
         print(">>> [测试 2] 保存设置并热重载...")
-        payload = {"values": {"user_daily_quota": 33, "mimo_api_key": "sk-test", "transcript_ttl_hours": 12}}
+        payload = {
+            "values": {
+                "user_daily_quota": 33,
+                "mimo_api_key": "sk-test",
+                "transcript_ttl_hours": 12,
+                "delivery_style": "persona",
+                "hybrid_visual_enabled": False,
+                "video_cache_ttl_minutes": 60,
+                "send_keyframe_image": True,
+            }
+        }
         original_json = web_api.json_body
 
         async def fake_json(default=None):
@@ -154,17 +172,34 @@ async def run_async() -> None:
             assert plugin.cfg.user_daily_quota == 33
             assert plugin.cfg.mimo_api_key == "sk-test"
             assert plugin._transcripts.ttl_seconds == 12 * 3600
+            assert plugin.cfg.delivery_style == "persona"
+            assert plugin.cfg.hybrid_visual_enabled is False
+            assert plugin.cfg.video_cache_ttl_minutes == 60
+            assert plugin.cfg.send_keyframe_image is True
             saved = json.loads((root / "config.json").read_text(encoding="utf-8"))
             assert saved["user_daily_quota"] == 33
+            assert saved["delivery_style"] == "persona"
+            assert saved["video_cache_ttl_minutes"] == 60
+
+            status = await api.get_status()
+            assert status["delivery_style"] == "persona"
+            assert status["hybrid_visual_enabled"] is False
+            assert status["video_cache_ttl_minutes"] == 60
 
             settings = await api.get_settings()
             assert settings["values"]["user_daily_quota"] == 33
+            assert settings["values"]["delivery_style"] == "persona"
+            assert settings["values"]["hybrid_visual_enabled"] is False
+            assert settings["values"]["video_cache_ttl_minutes"] == 60
+            assert settings["values"]["send_keyframe_image"] is True
             assert settings["secrets_present"]["mimo_api_key"] is True
 
-            payload = {"keys": ["user_daily_quota"]}
+            payload = {"keys": ["user_daily_quota", "delivery_style", "video_cache_ttl_minutes"]}
             reset = await api.reset_settings()
             assert reset.get("saved") is True
             assert plugin.cfg.user_daily_quota == 20
+            assert plugin.cfg.delivery_style == "tool"
+            assert plugin.cfg.video_cache_ttl_minutes == 30
             assert plugin.cfg.mimo_api_key == "sk-test", "恢复默认不应清空密钥"
         finally:
             web_api.json_body = original_json
@@ -248,7 +283,7 @@ async def run_astrbot_config_case() -> None:
                 "mimo_api_key": "sk-old",
             }
         )
-        api = PluginWebAPI(plugin, root, data, "astrbot_plugin_bilibili_watch", "1.1.6")
+        api = PluginWebAPI(plugin, root, data, "astrbot_plugin_bilibili_watch", "1.2.0")
         original_json = web_api.json_body
 
         async def fake_json(default=None):
@@ -269,12 +304,121 @@ async def run_astrbot_config_case() -> None:
     print("  -> AstrBotConfig 保存分支正常")
 
 
+async def run_empty_clear_cases() -> None:
+    print(">>> [测试 5] WebUI 显式清空覆盖 env/config.json 且不破坏初始空默认回退...")
+    saved_env = {k: os.environ.get(k) for k in ("VISION_PROVIDER_ID", "MIMO_API_KEY")}
+    original_json = web_api.json_body
+    try:
+        os.environ["VISION_PROVIDER_ID"] = "env/vision"
+        os.environ["MIMO_API_KEY"] = "sk-env"
+
+        # Case A: AstrBotConfig 初始 "" 回退 env/config.json；显式清空后置空且后续保存其他项不复活
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "plugin"
+            data = Path(tmp) / "data"
+            root.mkdir()
+            data.mkdir()
+            (root / "config.json").write_text(
+                json.dumps({"vision_provider_id": "file/vision", "mimo_api_key": "sk-file"}),
+                encoding="utf-8",
+            )
+            plugin = FakePlugin(root, data)
+            plugin._plugin_config = FakeAstrBotConfig(
+                {
+                    "vision_provider_id": "",
+                    "mimo_api_key": "",
+                    "user_daily_quota": 20,
+                    "cooldown_seconds": 15,
+                }
+            )
+            plugin.cfg = AppConfig.load(root, plugin._plugin_config)
+            assert plugin.cfg.vision_provider_id == "env/vision"
+            assert plugin.cfg.mimo_api_key == "sk-env"
+
+            api = PluginWebAPI(plugin, root, data, "astrbot_plugin_bilibili_watch", "1.2.0")
+            settings = await api.get_settings()
+            assert settings["values"]["vision_provider_id"] == "env/vision"
+            assert settings["secrets_present"]["mimo_api_key"] is True
+
+            payload: dict = {}
+
+            async def fake_json(default=None):
+                return payload
+
+            web_api.json_body = fake_json
+
+            # 保存无关项：未触碰的 "" 仍回退 env
+            payload = {"values": {"user_daily_quota": 15}}
+            res = await api.save_settings()
+            assert res.get("saved") is True
+            assert plugin.cfg.vision_provider_id == "env/vision"
+            assert plugin.cfg.mimo_api_key == "sk-env"
+
+            # 显式清空 vision_provider_id 与 mimo_api_key
+            payload = {"values": {"vision_provider_id": "", "mimo_api_key": "__clear__"}}
+            res = await api.save_settings()
+            assert res.get("saved") is True, res
+            assert plugin.cfg.vision_provider_id == "", f"未清空 vision_provider_id: {plugin.cfg.vision_provider_id!r}"
+            assert plugin.cfg.mimo_api_key == "", f"未清空 mimo_api_key: {plugin.cfg.mimo_api_key!r}"
+            assert res["values"]["vision_provider_id"] == ""
+            assert res["secrets_present"]["mimo_api_key"] is False
+
+            # 后续再保存其它项，已清空的键保持清空，不从 env/config.json 复活
+            payload = {"values": {"cooldown_seconds": 9}}
+            res = await api.save_settings()
+            assert res.get("saved") is True
+            assert plugin.cfg.cooldown_seconds == 9
+            assert plugin.cfg.vision_provider_id == ""
+            assert plugin.cfg.mimo_api_key == ""
+
+            # 后续重新设为非空，从 _cleared_keys 移除并生效
+            payload = {"values": {"vision_provider_id": "custom/v2", "mimo_api_key": "sk-custom"}}
+            res = await api.save_settings()
+            assert res.get("saved") is True
+            assert plugin.cfg.vision_provider_id == "custom/v2"
+            assert plugin.cfg.mimo_api_key == "sk-custom"
+            assert "vision_provider_id" not in api._cleared_keys
+            assert "mimo_api_key" not in api._cleared_keys
+
+        # Case B: 独立 config.json 模式（无 _plugin_config）同样可显式清空 env 变量
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "plugin"
+            data = Path(tmp) / "data"
+            root.mkdir()
+            data.mkdir()
+            plugin = FakePlugin(root, data)
+            plugin.cfg = AppConfig.load(root)
+            assert plugin.cfg.vision_provider_id == "env/vision"
+            assert plugin.cfg.mimo_api_key == "sk-env"
+
+            api = PluginWebAPI(plugin, root, data, "astrbot_plugin_bilibili_watch", "1.2.0")
+            payload = {"values": {"vision_provider_id": "", "mimo_api_key": "__clear__"}}
+
+            async def fake_json_b(default=None):
+                return payload
+
+            web_api.json_body = fake_json_b
+            res = await api.save_settings()
+            assert res.get("saved") is True, res
+            assert plugin.cfg.vision_provider_id == ""
+            assert plugin.cfg.mimo_api_key == ""
+    finally:
+        web_api.json_body = original_json
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    print("  -> 初始空默认回退 / 显式清空覆盖 env 与 config.json / 重设恢复均正确")
+
+
 def main() -> None:
     print("=" * 52)
     print("开始执行设置页 Web API 离线验证...")
     print("=" * 52)
     asyncio.run(run_async())
     asyncio.run(run_astrbot_config_case())
+    asyncio.run(run_empty_clear_cases())
     print("=" * 52)
     print("[PASS] Web API tests passed successfully!")
     print("=" * 52)

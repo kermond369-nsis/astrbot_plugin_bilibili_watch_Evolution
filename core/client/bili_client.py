@@ -21,12 +21,14 @@ import re
 import socket
 import ssl
 import string
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from astrbot.api import logger
@@ -46,9 +48,10 @@ UA = (
 )
 
 BV_RE = re.compile(r"BV[0-9A-Za-z]{10}")
-AV_RE = re.compile(r"av(\d+)", re.IGNORECASE)
+AV_RE = re.compile(r"(?<![0-9A-Za-z_])av(\d+)", re.IGNORECASE)
 B23_RE = re.compile(r"https?://b23\.tv/[0-9A-Za-z]+")
 PAGE_RE = re.compile(r"(?:[?&]|&amp;)(?:p|page)=(\d+)", re.IGNORECASE)
+REDIRECT_STATUSES = (301, 302, 303, 307, 308)
 
 
 def extract_page_number(text: str) -> int:
@@ -81,6 +84,42 @@ class StreamInfo:
         return bool(self.video_url)
 
 
+@dataclass
+class VideoShot:
+    """B 站原生进度条预览雪碧图（videoshot）索引。"""
+
+    images: list[str] = field(default_factory=list)
+    index: list[int] = field(default_factory=list)
+    img_x_len: int = 10
+    img_y_len: int = 10
+    img_x_size: int = 160
+    img_y_size: int = 90
+
+    @property
+    def ok(self) -> bool:
+        return bool(self.images) and self.img_x_len > 0 and self.img_y_len > 0
+
+
+class _IPv4HTTPConnection(http.client.HTTPConnection):
+    """仅走 IPv4 的 HTTP 连接，杜绝无 IPv6 出口时的多重重试假死。"""
+
+    def connect(self) -> None:
+        last_error: OSError | None = None
+        for family, socktype, proto, _canon, addr in socket.getaddrinfo(
+            self.host, self.port, socket.AF_INET, socket.SOCK_STREAM
+        ):
+            sock = socket.socket(family, socktype, proto)
+            sock.settimeout(self.timeout)
+            try:
+                sock.connect(addr)
+                self.sock = sock
+                return
+            except OSError as exc:
+                last_error = exc
+                sock.close()
+        raise last_error or OSError(f"{self.host} 没有可用的 IPv4 地址")
+
+
 class _IPv4HTTPSConnection(http.client.HTTPSConnection):
     """仅走 IPv4 的 HTTPS 连接，彻底杜绝无 IPv6 出口时的多重重试假死。"""
 
@@ -105,69 +144,76 @@ _SSL_CONTEXT = ssl.create_default_context()
 
 
 class BiliClient:
-    def __init__(self, sessdata: str = "", timeout: int = 15, interval: float = 0.5):
-        self._sessdata = sessdata.strip()
+    def __init__(
+        self,
+        sessdata: str = "",
+        timeout: int = 15,
+        interval: float = 0.5,
+        extra_cookies: dict[str, str] | None = None,
+    ):
+        self._sessdata = (sessdata or "").strip()
         self.timeout = timeout
         self.interval = max(0.0, interval)
         self._last_request = 0.0
+        self._lock = threading.Lock()
+        self._buvid_lock = threading.Lock()
+        self._wbi_lock = threading.Lock()
+
+        self._cookies: dict[str, str] = {}
+        if self._sessdata:
+            self._cookies["SESSDATA"] = self._sessdata
+        if extra_cookies:
+            for k, v in extra_cookies.items():
+                key = str(k or "").strip()
+                val = str(v or "").strip()
+                if not key or not val:
+                    continue
+                if key == "SESSDATA" and self._sessdata:
+                    continue
+                self._cookies[key] = val
+        if not self._sessdata and "SESSDATA" in self._cookies:
+            self._sessdata = self._cookies["SESSDATA"]
 
         self._headers = {
             "User-Agent": UA,
             "Referer": "https://www.bilibili.com/",
         }
-        if self._sessdata:
-            self._headers["Cookie"] = f"SESSDATA={self._sessdata}"
+        self._sync_cookie_header_locked()
 
         self._wbi_keys: tuple[str, str] | None = None
         self._wbi_time = 0.0
         self._buvid_ready = False
+        self._cid_meta_map: dict[int, tuple[int, str]] = {}
+
+    def _sync_cookie_header_locked(self) -> None:
+        if self._cookies:
+            self._headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in self._cookies.items())
 
     def _throttle(self):
-        delta = time.monotonic() - self._last_request
-        if delta < self.interval:
-            time.sleep(self.interval - delta)
-        self._last_request = time.monotonic()
+        with self._lock:
+            now = time.monotonic()
+            if self._last_request <= 0.0 or self.interval <= 0.0:
+                target = now
+            else:
+                target = max(now, self._last_request + self.interval)
+            self._last_request = target
+            wait = target - now
+        if wait > 0:
+            time.sleep(wait)
 
     def media_headers(self) -> dict[str, str]:
         """给 ffmpeg 用的请求头（含登录 Cookie，1080P 流需要）。"""
         headers = {"Referer": "https://www.bilibili.com/", "User-Agent": UA}
-        if self._sessdata:
-            headers["Cookie"] = f"SESSDATA={self._sessdata}"
+        with self._lock:
+            cookie = self._headers.get("Cookie", "")
+        if cookie:
+            headers["Cookie"] = cookie
         return headers
 
-    def request_raw(self, url: str, headers: dict[str, str] | None = None) -> bytes:
-        self._throttle()
-        merged = dict(self._headers)
-        if headers:
-            merged.update(headers)
-
-        parsed = urllib.parse.urlsplit(url)
-        if parsed.scheme == "https":
-            path = parsed.path or "/"
-            if parsed.query:
-                path += "?" + parsed.query
-            conn = _IPv4HTTPSConnection(
-                parsed.hostname, parsed.port or 443, timeout=self.timeout, context=_SSL_CONTEXT
-            )
-            try:
-                conn.request("GET", path, headers=merged)
-                resp = conn.getresponse()
-                status = resp.status
-                resp_headers = resp.headers
-                raw = resp.read()
-            finally:
-                conn.close()
-
-            if status >= 400:
-                raise urllib.error.HTTPError(url, status, resp.reason or "HTTP error", resp_headers, None)
-            encoding = resp_headers.get("Content-Encoding", "")
-        else:
-            req = urllib.request.Request(url, headers=merged)
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                raw = resp.read()
-                encoding = resp.headers.get("Content-Encoding", "")
-
-        # 智能解压
+    @staticmethod
+    def _decompress_raw(raw: bytes, encoding: str = "") -> bytes:
+        if not raw:
+            return raw
         if raw[:2] == b"\x1f\x8b":
             return gzip.decompress(raw)
         if encoding == "deflate" or (raw[:1] not in (b"{", b"[", b"<")):
@@ -178,6 +224,83 @@ class BiliClient:
                     return zlib.decompress(raw, -zlib.MAX_WBITS)
                 except Exception:
                     return raw
+        return raw
+
+    def _send_request_once(
+        self, url: str, headers: dict[str, str]
+    ) -> tuple[int, str, Any, bytes]:
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError(f"无效的 URL: {url}")
+
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+
+        if parsed.scheme == "https":
+            conn: http.client.HTTPConnection = _IPv4HTTPSConnection(
+                parsed.hostname, parsed.port or 443, timeout=self.timeout, context=_SSL_CONTEXT
+            )
+        else:
+            conn = _IPv4HTTPConnection(
+                parsed.hostname, parsed.port or 80, timeout=self.timeout
+            )
+
+        try:
+            conn.request("GET", path, headers=headers)
+            resp = conn.getresponse()
+            status = resp.status
+            reason = resp.reason or "HTTP error"
+            resp_headers = resp.headers
+            raw = resp.read()
+        finally:
+            conn.close()
+        return status, reason, resp_headers, raw
+
+    def _request_with_redirects(
+        self,
+        url: str,
+        headers: dict[str, str] | None = None,
+        max_redirects: int = 5,
+        stop_on_video_id: bool = False,
+    ) -> tuple[bytes, str]:
+        current_url = url
+        for hop in range(max_redirects + 1):
+            self._throttle()
+            with self._lock:
+                merged = dict(self._headers)
+            if headers:
+                merged.update(headers)
+
+            status, reason, resp_headers, raw = self._send_request_once(current_url, merged)
+
+            if status in REDIRECT_STATUSES:
+                location = (
+                    resp_headers.get("Location") or resp_headers.get("location") or ""
+                ).strip()
+                if not location:
+                    encoding = resp_headers.get("Content-Encoding", "")
+                    return self._decompress_raw(raw, encoding), current_url
+                if hop >= max_redirects:
+                    raise urllib.error.HTTPError(
+                        current_url, status, f"Too many redirects (>{max_redirects})", resp_headers, None
+                    )
+                next_url = urllib.parse.urljoin(current_url, location)
+                if stop_on_video_id and (BV_RE.search(next_url) or AV_RE.search(next_url)):
+                    return b"", next_url
+                current_url = next_url
+                continue
+
+            if status >= 400:
+                raise urllib.error.HTTPError(current_url, status, reason, resp_headers, None)
+
+            encoding = resp_headers.get("Content-Encoding", "")
+            return self._decompress_raw(raw, encoding), current_url
+
+        return b"", current_url
+
+    def request_raw(self, url: str, headers: dict[str, str] | None = None) -> bytes:
+        raw, _final_url = self._request_with_redirects(url, headers=headers, max_redirects=5)
         return raw
 
     def get_json(self, url: str, headers: dict[str, str] | None = None, retries: int = 2) -> dict:
@@ -199,32 +322,64 @@ class BiliClient:
         return {}
 
     def ensure_buvid(self):
-        if self._buvid_ready:
-            return
-        try:
-            data = self.get_json("https://api.bilibili.com/x/frontend/finger/spi")
-            b3 = data["data"]["b_3"]
-            b4 = data["data"]["b_4"]
-            import uuid
+        with self._lock:
+            if self._buvid_ready:
+                return
+        with self._buvid_lock:
+            with self._lock:
+                if self._buvid_ready:
+                    return
+            try:
+                data = self.get_json("https://api.bilibili.com/x/frontend/finger/spi")
+                d = data.get("data") or {}
+                b3 = str(d.get("b_3") or "").strip()
+                b4 = str(d.get("b_4") or "").strip()
+                if b3 and b4:
+                    with self._lock:
+                        if not self._buvid_ready:
+                            self._cookies.setdefault("buvid3", b3)
+                            self._cookies.setdefault("buvid4", b4)
+                            self._cookies.setdefault("_uuid", str(uuid.uuid4()))
+                            self._cookies.setdefault("b_nut", str(int(time.time())))
+                            self._sync_cookie_header_locked()
+                            self._buvid_ready = True
+            except Exception:
+                pass
 
-            cookie = f"buvid3={b3}; buvid4={b4}; _uuid={uuid.uuid4()}; b_nut={int(time.time())}"
-            curr = self._headers.get("Cookie", "")
-            self._headers["Cookie"] = f"{curr}; {cookie}" if curr else cookie
-            self._buvid_ready = True
-        except Exception:
-            pass
+    def check_cookie_refresh(self) -> dict:
+        """检查当前登录 Cookie 是否需要刷新。失败时优雅降级返回默认值。"""
+        url = "https://passport.bilibili.com/x/passport-login/web/cookie/info"
+        try:
+            payload = self.get_json(url, retries=1)
+            data = payload.get("data")
+            if payload.get("code") == 0 and isinstance(data, dict):
+                return {
+                    "ok": True,
+                    "refresh": bool(data.get("refresh", False)),
+                    "timestamp": int(data.get("timestamp") or 0),
+                }
+            return {"ok": False, "refresh": False, "timestamp": 0}
+        except Exception as exc:
+            logger.warning(f"检查 Cookie 刷新状态失败: {exc}")
+            return {"ok": False, "refresh": False, "timestamp": 0}
 
     def wbi_keys(self) -> tuple[str, str]:
-        if self._wbi_keys and time.monotonic() - self._wbi_time < 30:
-            return self._wbi_keys
-        data = self.get_json("https://api.bilibili.com/x/web-interface/nav")
-        img_url = data["data"]["wbi_img"]["img_url"]
-        sub_url = data["data"]["wbi_img"]["sub_url"]
-        img_key = img_url.rsplit("/", 1)[-1].split(".")[0]
-        sub_key = sub_url.rsplit("/", 1)[-1].split(".")[0]
-        self._wbi_keys = (img_key, sub_key)
-        self._wbi_time = time.monotonic()
-        return self._wbi_keys
+        with self._lock:
+            if self._wbi_keys and time.monotonic() - self._wbi_time < 30:
+                return self._wbi_keys
+        with self._wbi_lock:
+            with self._lock:
+                if self._wbi_keys and time.monotonic() - self._wbi_time < 30:
+                    return self._wbi_keys
+            data = self.get_json("https://api.bilibili.com/x/web-interface/nav")
+            img_url = data["data"]["wbi_img"]["img_url"]
+            sub_url = data["data"]["wbi_img"]["sub_url"]
+            img_key = img_url.rsplit("/", 1)[-1].split(".")[0]
+            sub_key = sub_url.rsplit("/", 1)[-1].split(".")[0]
+            with self._lock:
+                self._wbi_keys = (img_key, sub_key)
+                self._wbi_time = time.monotonic()
+                return self._wbi_keys
 
     def wbi_sign(self, params: dict) -> dict:
         img_key, sub_key = self.wbi_keys()
@@ -239,15 +394,50 @@ class BiliClient:
 
     def resolve_ref(self, ref_or_url: str) -> str:
         """从任意文本/短链中提取 BV/av 号；分 P 链接保留 ?p=N。"""
-        text = ref_or_url.strip()
+        text = (ref_or_url or "").strip()
         page = extract_page_number(text)
-        if "b23.tv" in text:
+        b23_match = B23_RE.search(text)
+        if b23_match:
+            b23_url = b23_match.group(0)
             try:
-                raw_text = self.request_raw(text).decode("utf-8", "replace")
-                page = page or extract_page_number(raw_text)
-                match = BV_RE.search(raw_text)
-                if match:
-                    return with_page(match.group(0), page)
+                request_raw_overridden = (
+                    "request_raw" in self.__dict__
+                    or type(self).request_raw is not BiliClient.request_raw
+                )
+                if request_raw_overridden:
+                    raw = self.request_raw(b23_url)
+                    final_url = ""
+                else:
+                    raw, final_url = self._request_with_redirects(
+                        b23_url, max_redirects=5, stop_on_video_id=True
+                    )
+                if final_url:
+                    resolved_page = page or extract_page_number(final_url)
+                    match = BV_RE.search(final_url)
+                    if match:
+                        return with_page(match.group(0), resolved_page)
+                    match = AV_RE.search(final_url)
+                    if match:
+                        return with_page(f"av{match.group(1)}", resolved_page)
+                if raw:
+                    raw_text = raw.decode("utf-8", "replace")
+                    resolved_page = page or extract_page_number(raw_text)
+                    match = BV_RE.search(raw_text)
+                    if match:
+                        return with_page(match.group(0), resolved_page)
+                    match = AV_RE.search(raw_text)
+                    if match:
+                        return with_page(f"av{match.group(1)}", resolved_page)
+            except urllib.error.HTTPError as exc:
+                err_url = str(getattr(exc, "url", "") or "")
+                if err_url:
+                    resolved_page = page or extract_page_number(err_url)
+                    match = BV_RE.search(err_url)
+                    if match:
+                        return with_page(match.group(0), resolved_page)
+                    match = AV_RE.search(err_url)
+                    if match:
+                        return with_page(f"av{match.group(1)}", resolved_page)
             except Exception:
                 pass
         match = BV_RE.search(text)
@@ -259,9 +449,9 @@ class BiliClient:
         return text
 
     def get_video_meta(self, ref: str, page: int | None = None) -> RawVideoMeta:
-        page = page or extract_page_number(ref) or 1
+        explicit_page = page or extract_page_number(ref)
         raw_id = self.resolve_ref(ref)
-        page = page or extract_page_number(raw_id) or 1
+        resolved_page = explicit_page or extract_page_number(raw_id) or 1
         bvid = raw_id.split("?", 1)[0]
         if bvid.startswith("BV"):
             url = f"https://api.bilibili.com/x/web-interface/view?bvid={bvid}"
@@ -270,13 +460,14 @@ class BiliClient:
         else:
             raise ValueError(f"无法识别的 B 站视频标识: {ref}")
 
+        self.ensure_buvid()
         payload = self.get_json(url)
         data = payload.get("data") or {}
         if not data:
             raise RuntimeError(f"获取视频信息失败: {payload.get('message')}")
 
         pages = data.get("pages") or []
-        page_idx = min(max(1, page), len(pages) or 1)
+        page_idx = min(max(1, resolved_page), len(pages) or 1)
         p_data = pages[page_idx - 1] if pages else data
         stat = data.get("stat") or {}
         series_title = str(data.get("title") or "")
@@ -284,7 +475,7 @@ class BiliClient:
         if len(pages) > 1 and part_title:
             series_title = f"{series_title}｜P{page_idx} {part_title}"
 
-        return RawVideoMeta(
+        meta = RawVideoMeta(
             bvid=str(data.get("bvid") or bvid),
             aid=int(data.get("aid") or 0),
             cid=int(p_data.get("cid") or data.get("cid") or 0),
@@ -307,6 +498,31 @@ class BiliClient:
             shares=int(stat.get("share") or 0),
         )
 
+        cover_url = str(data.get("pic") or "")
+        if cover_url.startswith("//"):
+            cover_url = "https:" + cover_url
+        page_list = [
+            {
+                "page": idx,
+                "part": str(p.get("part") or "").strip(),
+                "duration": int(p.get("duration") or 0),
+            }
+            for idx, p in enumerate(pages, start=1)
+        ]
+        setattr(meta, "cover_url", cover_url)
+        setattr(meta, "pages", page_list)
+        if meta.aid:
+            with self._lock:
+                if len(self._cid_meta_map) >= 128:
+                    self._cid_meta_map.clear()
+                if meta.cid:
+                    self._cid_meta_map[meta.cid] = (meta.aid, meta.bvid)
+                for p in pages:
+                    p_cid = int(p.get("cid") or 0)
+                    if p_cid:
+                        self._cid_meta_map[p_cid] = (meta.aid, meta.bvid)
+        return meta
+
     def get_tags(self, bvid: str) -> list[str]:
         """视频标签。失败不影响主流程。"""
         try:
@@ -317,18 +533,50 @@ class BiliClient:
         except Exception:
             return []
 
-    def get_subtitle_track(self, bvid: str, cid: int) -> SubtitleTrack:
-        """抓取字幕并保留来源信息。
+    @staticmethod
+    def _parse_view_points(data: dict) -> list[dict]:
+        raw_vps = data.get("view_points") or []
+        view_points: list[dict] = []
+        for vp in raw_vps:
+            if not isinstance(vp, dict):
+                continue
+            content = str(vp.get("content") or "").strip()
+            if not content:
+                continue
+            try:
+                start = float(vp.get("from") or 0.0)
+                end = float(vp.get("to") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            img_url = str(vp.get("imgUrl") or vp.get("img_url") or "").strip()
+            if img_url.startswith("//"):
+                img_url = "https:" + img_url
+            view_points.append(
+                {
+                    "from": start,
+                    "to": end,
+                    "content": content,
+                    "img_url": img_url,
+                }
+            )
+        return view_points
+
+    def get_player_extras(self, bvid: str, cid: int) -> tuple[SubtitleTrack, list[dict]]:
+        """一次性抓取字幕与官方分段看点（view_points）。
 
         B 站的 `wbi/v2` 与 `player/v2` 两个接口在不同视频上返回并不一致：
         实测有视频只有 `player/v2` 能看到 AI 字幕，因此这里做双接口兜底。
         """
+        self.ensure_buvid()
         sub_list: list[dict] = []
+        view_points: list[dict] = []
         try:
             params = self.wbi_sign({"bvid": bvid, "cid": cid})
             url = f"https://api.bilibili.com/x/player/wbi/v2?{urllib.parse.urlencode(params)}"
             payload = self.get_json(url)
-            sub_list = ((payload.get("data") or {}).get("subtitle") or {}).get("subtitles") or []
+            data = payload.get("data") or {}
+            sub_list = (data.get("subtitle") or {}).get("subtitles") or []
+            view_points = self._parse_view_points(data)
         except Exception as exc:
             logger.warning(f"wbi 字幕接口失败，尝试 player/v2: {exc}")
 
@@ -336,12 +584,15 @@ class BiliClient:
             try:
                 url = f"https://api.bilibili.com/x/player/v2?bvid={urllib.parse.quote(bvid)}&cid={cid}"
                 payload = self.get_json(url)
-                sub_list = ((payload.get("data") or {}).get("subtitle") or {}).get("subtitles") or []
+                data = payload.get("data") or {}
+                sub_list = (data.get("subtitle") or {}).get("subtitles") or []
+                if not view_points:
+                    view_points = self._parse_view_points(data)
             except Exception as exc:
-                return SubtitleTrack(error=f"字幕接口失败: {exc}")
+                return SubtitleTrack(error=f"字幕接口失败: {exc}"), view_points
 
         if not sub_list:
-            return SubtitleTrack()
+            return SubtitleTrack(), view_points
 
         chosen = None
         for lang_code in ("zh-Hans", "zh", "ai-zh", "en", "ja"):
@@ -358,12 +609,15 @@ class BiliClient:
         if sub_url.startswith("//"):
             sub_url = "https:" + sub_url
         if not sub_url:
-            return SubtitleTrack(lang=str(chosen.get("lan") or ""), error="字幕地址为空")
+            return SubtitleTrack(lang=str(chosen.get("lan") or ""), error="字幕地址为空"), view_points
 
         try:
             raw_sub = self.get_json(sub_url)
         except Exception as exc:
-            return SubtitleTrack(lang=str(chosen.get("lan") or ""), error=f"字幕内容下载失败: {exc}")
+            return (
+                SubtitleTrack(lang=str(chosen.get("lan") or ""), error=f"字幕内容下载失败: {exc}"),
+                view_points,
+            )
 
         items: list[RawSubtitleItem] = []
         for body in raw_sub.get("body") or []:
@@ -375,12 +629,130 @@ class BiliClient:
 
         lang = str(chosen.get("lan") or "")
         is_ai = lang.startswith("ai-") or int(chosen.get("type") or 0) == 1
-        return SubtitleTrack(
+        track = SubtitleTrack(
             items=items,
             source="ai" if is_ai else "official",
             lang=lang,
             lang_doc=str(chosen.get("lan_doc") or ""),
         )
+        return track, view_points
+
+    def get_subtitle_track(self, bvid: str, cid: int) -> SubtitleTrack:
+        """抓取字幕并保留来源信息（委托给 get_player_extras）。"""
+        return self.get_player_extras(bvid, cid)[0]
+
+    @staticmethod
+    def _extract_pbp_payload(payload: Any) -> dict:
+        """兼容新版 r=loader modules 封装与旧版平铺 PBP JSON，统一返回含 step_sec/events 的字典。"""
+        if not isinstance(payload, dict):
+            return {}
+        if "events" in payload or "step_sec" in payload:
+            return payload
+        modules = payload.get("modules")
+        if not isinstance(modules, list):
+            data_node = payload.get("data")
+            if isinstance(data_node, dict):
+                if "events" in data_node or "step_sec" in data_node:
+                    return data_node
+                modules = data_node.get("modules")
+        if isinstance(modules, list):
+            for mod in modules:
+                if not isinstance(mod, dict):
+                    continue
+                if mod.get("load_mode") != "pbp" and mod.get("name") != "pbp":
+                    continue
+                params = mod.get("params")
+                if isinstance(params, dict) and isinstance(params.get("data"), dict):
+                    return params["data"]
+        return {}
+
+    def get_pbp(self, cid: int, aid: int = 0, bvid: str = "") -> dict:
+        """获取 B 站高能进度条（PBP）曲线数据。
+
+        优先使用现行 Web 播放器协议（`aid + cid + r=loader`）并自动解包 `modules[*].params.data`；
+        仅传 `cid` 时会自动复用此前 `get_video_meta` 缓存的 `(aid, bvid)`。
+        HTTP 404（无高能数据）静默返回 `{}`，仅记录 debug 日志，避免刷屏 warning。
+        """
+        self.ensure_buvid()
+        cid_int = int(cid or 0)
+        if not cid_int:
+            return {}
+
+        aid_int = int(aid or 0)
+        bvid_str = str(bvid or "").strip()
+        if not aid_int:
+            with self._lock:
+                cached = self._cid_meta_map.get(cid_int)
+            if cached:
+                aid_int = cached[0]
+                if not bvid_str:
+                    bvid_str = cached[1]
+
+        if aid_int > 0:
+            qs: dict[str, Any] = {"aid": aid_int, "cid": cid_int, "r": "loader"}
+            if bvid_str:
+                qs["bvid"] = bvid_str
+            url = f"https://bvc.bilivideo.com/pbp/data?{urllib.parse.urlencode(qs)}"
+        else:
+            url = f"https://bvc.bilivideo.com/pbp/data?cid={cid_int}"
+
+        try:
+            payload = self.get_json(url, retries=1)
+            return self._extract_pbp_payload(payload)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                logger.debug(f"高能进度条无数据 (404) cid={cid_int}")
+                return {}
+            logger.warning(f"获取高能进度条失败 cid={cid_int}: HTTP {exc.code}")
+            return {}
+        except Exception as exc:
+            logger.warning(f"获取高能进度条失败 cid={cid_int}: {exc}")
+            return {}
+
+    def get_videoshot(self, bvid: str, cid: int) -> VideoShot | None:
+        """获取 B 站原生进度条预览雪碧图索引。失败或无数据返回 None。"""
+        self.ensure_buvid()
+        if not bvid or not cid:
+            return None
+        url = (
+            f"https://api.bilibili.com/x/player/videoshot"
+            f"?bvid={urllib.parse.quote(bvid)}&cid={int(cid)}&index=1"
+        )
+        try:
+            payload = self.get_json(url, retries=1)
+            if payload.get("code") not in (None, 0):
+                return None
+            data = payload.get("data") or {}
+            raw_images = data.get("image") or data.get("images") or []
+            images: list[str] = []
+            for img in raw_images:
+                img_url = str(img or "").strip()
+                if not img_url:
+                    continue
+                if img_url.startswith("//"):
+                    img_url = "https:" + img_url
+                images.append(img_url)
+            if not images:
+                return None
+            raw_index = data.get("index") or []
+            index: list[int] = []
+            for ts in raw_index:
+                try:
+                    index.append(int(ts))
+                except (TypeError, ValueError):
+                    continue
+            shot = VideoShot(
+                images=images,
+                index=index,
+                img_x_len=int(data.get("img_x_len") or 10),
+                img_y_len=int(data.get("img_y_len") or 10),
+                img_x_size=int(data.get("img_x_size") or 160),
+                img_y_size=int(data.get("img_y_size") or 90),
+            )
+            return shot if shot.ok else None
+        except Exception as exc:
+            logger.warning(f"获取 videoshot 失败 bvid={bvid} cid={cid}: {exc}")
+            return None
 
     def get_subtitles(self, bvid: str, cid: int) -> list[RawSubtitleItem]:
         """兼容旧调用：只返回字幕条目。"""
@@ -412,6 +784,7 @@ class BiliClient:
 
         单页 ps 上限为 20；需要更多时按页拉取，并把楼中楼里同样有信息量的回复带上。
         """
+        self.ensure_buvid()
         comments: list[RawComment] = []
         seen: set[str] = set()
 
@@ -484,6 +857,7 @@ class BiliClient:
         旧实现按 height 升序取第一个 >=360 的流，登录后反而恒选 360P；
         这里改为取最高画质（最高 1080P，登录态不足时自动降级）。
         """
+        self.ensure_buvid()
         target_qn = 120 if self._sessdata else 32
         params = self.wbi_sign(
             {"bvid": bvid, "cid": cid, "qn": target_qn, "fnval": 4048, "fourk": 1}

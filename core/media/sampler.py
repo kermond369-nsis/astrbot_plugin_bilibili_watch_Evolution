@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 from dataclasses import dataclass, field
@@ -17,6 +18,8 @@ from pathlib import Path
 from typing import Sequence
 
 from astrbot.api import logger
+
+from core.cleaner.frame_filter import is_blank_or_solid_frame
 
 THUMB_HEIGHT = 480
 THUMB_MAX_FRAMES = 300
@@ -293,6 +296,291 @@ def sample_stream(
         pass
     return result
 
+def _vs_attr(obj, key: str, default):
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def _normalize_videoshot_url(url: str) -> str:
+    raw = str(url or "").strip()
+    if raw.startswith("//"):
+        return "https:" + raw
+    return raw
+
+
+def _select_videoshot_indices(
+    timestamps: Sequence[float],
+    duration: float,
+    target_count: int,
+    anchor_times: Sequence[float] | None = None,
+) -> list[int]:
+    """从雪碧图索引里挑出最多 target_count 个瓦片序号（按时间升序）。
+
+    优先命中 anchor_times，其余槽位尽量跳过片头片尾 3% 做均匀覆盖。
+    """
+    total = len(timestamps)
+    if total == 0:
+        return []
+    target_count = max(1, int(target_count))
+    if total <= target_count:
+        return sorted(range(total), key=lambda i: (timestamps[i], i))
+
+    eff_duration = max(float(duration or 0.0), float(timestamps[-1]), 1.0)
+    start_safe = eff_duration * 0.03
+    end_safe = eff_duration * 0.97
+
+    chosen: list[int] = []
+    chosen_set: set[int] = set()
+
+    # 1. 优先命中锚点时间（保留调用方优先级顺序）
+    if anchor_times:
+        for anchor in anchor_times:
+            if len(chosen) >= target_count:
+                break
+            if anchor is None:
+                continue
+            af = float(anchor)
+            best_idx = min(range(total), key=lambda i: abs(timestamps[i] - af))
+            if best_idx not in chosen_set:
+                chosen.append(best_idx)
+                chosen_set.add(best_idx)
+
+    # 2. 剩余配额在安全区间内做均匀覆盖
+    remaining = target_count - len(chosen)
+    if remaining > 0:
+        safe_pool = [i for i, t in enumerate(timestamps) if start_safe <= t <= end_safe]
+        span = max(1e-6, end_safe - start_safe)
+        step = span / target_count
+
+        covered_bins: set[int] = set()
+        for idx in chosen:
+            t = timestamps[idx]
+            if start_safe <= t <= end_safe:
+                b = min(target_count - 1, max(0, int((t - start_safe) / step)))
+                covered_bins.add(b)
+
+        uncovered_bins = [b for b in range(target_count) if b not in covered_bins]
+        if len(uncovered_bins) > remaining:
+            if remaining == 1:
+                pick_bins = [uncovered_bins[len(uncovered_bins) // 2]]
+            else:
+                pick_bins = [
+                    uncovered_bins[round(j * (len(uncovered_bins) - 1) / (remaining - 1))]
+                    for j in range(remaining)
+                ]
+        else:
+            pick_bins = uncovered_bins
+
+        for b in pick_bins:
+            if len(chosen) >= target_count:
+                break
+            lo = start_safe + b * step
+            hi = lo + step
+            center = (lo + hi) / 2.0
+            pool = [i for i in safe_pool if i not in chosen_set]
+            if not pool:
+                pool = [i for i in range(total) if i not in chosen_set]
+            if not pool:
+                break
+            in_bin = [i for i in pool if lo <= timestamps[i] < hi]
+            cand = in_bin if in_bin else pool
+            best_idx = min(cand, key=lambda i: abs(timestamps[i] - center))
+            chosen.append(best_idx)
+            chosen_set.add(best_idx)
+
+        while len(chosen) < target_count:
+            pool = [i for i in safe_pool if i not in chosen_set]
+            if not pool:
+                pool = [i for i in range(total) if i not in chosen_set]
+            if not pool:
+                break
+            if chosen:
+                best_idx = max(
+                    pool,
+                    key=lambda i: min(abs(timestamps[i] - timestamps[c]) for c in chosen),
+                )
+            else:
+                best_idx = pool[len(pool) // 2]
+            chosen.append(best_idx)
+            chosen_set.add(best_idx)
+
+    chosen.sort(key=lambda i: (timestamps[i], i))
+    return chosen
+
+
+def sample_videoshot(
+    videoshot_info,
+    duration: float,
+    out_dir: Path,
+    fetch_bytes,
+    target_count: int = 12,
+    anchor_times: Sequence[float] | None = None,
+) -> SamplingResult:
+    """从 B 站原生 videoshot 雪碧图按需下载并裁切缩略图，零 ffmpeg 零视频流带宽。"""
+    eff_duration = max(0.0, float(duration or 0.0))
+    if videoshot_info is None:
+        return SamplingResult(duration=eff_duration, error="无 videoshot 数据")
+
+    raw_images = _vs_attr(videoshot_info, "images", None)
+    if not raw_images and isinstance(videoshot_info, dict):
+        raw_images = videoshot_info.get("image")
+    images = [_normalize_videoshot_url(u) for u in (raw_images or []) if str(u or "").strip()]
+    if not images:
+        return SamplingResult(duration=eff_duration, error="videoshot 缺少雪碧图地址")
+
+    x_len = max(1, int(_vs_attr(videoshot_info, "img_x_len", 10) or 10))
+    y_len = max(1, int(_vs_attr(videoshot_info, "img_y_len", 10) or 10))
+    x_size = max(1, int(_vs_attr(videoshot_info, "img_x_size", 160) or 160))
+    y_size = max(1, int(_vs_attr(videoshot_info, "img_y_size", 90) or 90))
+    per_sheet = x_len * y_len
+    max_tiles = len(images) * per_sheet
+
+    raw_index = _vs_attr(videoshot_info, "index", None) or []
+    if raw_index:
+        timestamps = [float(t) for t in list(raw_index)[:max_tiles]]
+    elif eff_duration > 0:
+        timestamps = [round(k * eff_duration / max_tiles, 2) for k in range(max_tiles)]
+    else:
+        return SamplingResult(duration=eff_duration, error="videoshot 缺少时间索引")
+
+    if not timestamps:
+        return SamplingResult(duration=eff_duration, error="videoshot 时间索引为空")
+
+    try:
+        from PIL import Image
+    except Exception as exc:  # pragma: no cover
+        return SamplingResult(duration=eff_duration, error=f"缺少 PIL: {exc}")
+
+    selected_indices = _select_videoshot_indices(
+        timestamps,
+        eff_duration,
+        target_count=target_count,
+        anchor_times=anchor_times,
+    )
+    if not selected_indices:
+        return SamplingResult(duration=eff_duration, error="未选出有效雪碧图瓦片")
+
+    # 只下载被选中瓦片所在的雪碧图
+    needed_sheets = sorted({idx // per_sheet for idx in selected_indices})
+    sheet_images: dict[int, object] = {}
+    for sheet_idx in needed_sheets:
+        url = images[sheet_idx]
+        if not _is_allowed_url(url):
+            logger.warning(f"跳过非 http(s) 的 videoshot 地址: {url}")
+            continue
+        try:
+            raw = fetch_bytes(url)
+            if not raw:
+                continue
+            with Image.open(io.BytesIO(raw)) as loaded:
+                sheet_images[sheet_idx] = loaded.convert("RGB")
+        except Exception as exc:
+            logger.warning(f"下载或解码 videoshot 雪碧图失败 ({url}): {exc}")
+            continue
+
+    if not sheet_images:
+        return SamplingResult(duration=eff_duration, error="videoshot 雪碧图下载或解码失败")
+
+    vs_dir = Path(out_dir) / "videoshot"
+    vs_dir.mkdir(parents=True, exist_ok=True)
+    for old in vs_dir.glob("*.jpg"):
+        old.unlink(missing_ok=True)
+
+    thumbs: list[Sample] = []
+    next_index = 1
+    try:
+        for tile_idx in selected_indices:
+            sheet_idx = tile_idx // per_sheet
+            sprite = sheet_images.get(sheet_idx)
+            if sprite is None:
+                continue
+            local = tile_idx % per_sheet
+            row = local // x_len
+            col = local % x_len
+            x0 = col * x_size
+            y0 = row * y_size
+            x1 = x0 + x_size
+            y1 = y0 + y_size
+            if x0 >= sprite.width or y0 >= sprite.height or x1 > sprite.width or y1 > sprite.height:
+                continue
+
+            out_path = vs_dir / f"{next_index:05d}.jpg"
+            try:
+                tile = sprite.crop((x0, y0, x1, y1))
+                tile.save(out_path, quality=88)
+            except Exception as exc:
+                logger.warning(f"裁切 videoshot 瓦片失败 (tile={tile_idx}): {exc}")
+                out_path.unlink(missing_ok=True)
+                continue
+
+            if is_blank_or_solid_frame(out_path):
+                out_path.unlink(missing_ok=True)
+                continue
+
+            thumbs.append(Sample(index=next_index, time=round(timestamps[tile_idx], 2), thumb=out_path))
+            next_index += 1
+    finally:
+        for sprite in sheet_images.values():
+            try:
+                sprite.close()
+            except Exception:
+                pass
+
+    if not thumbs:
+        return SamplingResult(duration=eff_duration, error="videoshot 瓦片全为空白或裁切失败")
+
+    actual_duration = max(eff_duration, float(timestamps[-1]), 1.0)
+    return SamplingResult(
+        thumbs=thumbs,
+        huds=[],
+        thumb_fps=round(len(thumbs) / actual_duration, 4),
+        hud_interval=0.0,
+        duration=eff_duration or actual_duration,
+    )
+
+
+def find_cached_frame(
+    workdir: Path,
+    target_seconds: float,
+    tolerance: float = 2.0,
+) -> tuple[Path, float] | None:
+    """在本地采样缓存目录中查找最接近 target_seconds 的缩略图帧。"""
+    root = Path(workdir)
+    meta_path = root / "sample_meta.json"
+    thumb_dir = root / "thumbs"
+    if not meta_path.exists() or not thumb_dir.exists():
+        return None
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+        thumb_fps = float(data.get("thumb_fps") or 0.0)
+    except Exception:
+        return None
+    if thumb_fps <= 0:
+        return None
+
+    thumbs = sorted(thumb_dir.glob("*.jpg"))
+    if not thumbs:
+        return None
+
+    target = float(target_seconds)
+    tol = max(0.0, float(tolerance))
+    best_path: Path | None = None
+    best_time = 0.0
+    best_diff = float("inf")
+    for i, path in enumerate(thumbs):
+        ts = round(i / thumb_fps, 2)
+        diff = abs(ts - target)
+        if diff < best_diff:
+            best_diff = diff
+            best_path = path
+            best_time = ts
+
+    if best_path is not None and best_diff <= tol:
+        return (best_path, best_time)
+    return None
+
+
 def analyze_changes(thumbs: Sequence[Path]) -> tuple[list[float], list[float]]:
     """返回 (变化分, 亮度) 两个等长序列。
 
@@ -453,13 +741,32 @@ def _crop_window(image, window: tuple[float, float]):
     return image.crop((left, 0, right, height))
 
 
-def crop_hud_frame(frame_path: Path, portrait: bool | None = None) -> Path | None:
-    """从整帧裁出底栏 UI（横屏右下角 / 竖屏底部通栏），放大 2 倍。"""
+def crop_frame_region(
+    frame_path: Path,
+    region: str = "bottom",
+    portrait: bool | None = None,
+) -> Path | None:
+    """按区域裁切关键帧并放大，供视觉细看。
+
+    - "none": 不裁切，返回 None；
+    - "bottom": 底栏 UI 裁片（横屏自适应窗口 / 竖屏底部通栏），放大 2 倍；
+    - "top": 有效画面顶部 30%，放大 2 倍；
+    - "center": 有效画面中心 60%x60%，放大 1.5 倍；
+    - "left" / "right": 左右 50% 宽 x 中部 70% 高，放大 1.5 倍。
+    """
+    reg = (region or "bottom").strip().lower()
+    if reg == "none":
+        return None
+    if reg not in ("bottom", "top", "center", "left", "right"):
+        return None
+
     try:
         from PIL import Image
 
         with Image.open(frame_path) as img:
             width, height = img.size
+            if width < 1 or height < 1:
+                return None
             if portrait is None:
                 portrait = height > width
             small = img.convert("L").resize((64, 36))
@@ -474,24 +781,71 @@ def crop_hud_frame(frame_path: Path, portrait: bool | None = None) -> Path | Non
             top = content_rows[0] if content_rows else 0
             bottom = content_rows[-1] + 1 if content_rows else 36
             content_top = int(height * top / 36)
-            content_bottom = int(height * bottom / 36)
+            content_bottom = max(content_top + 1, int(height * bottom / 36))
             content_height = max(1, content_bottom - content_top)
-            fx, fy, fw, fh = hud_crop_fraction(portrait)
-            box = (
-                int(width * fx),
-                max(content_top, content_top + int(content_height * fy)),
-                int(width * min(1.0, fx + fw)),
-                min(content_bottom, content_top + int(content_height * (fy + fh))),
-            )
-            band = img.crop(box)
-            window = (0.0, 1.0) if portrait else choose_hud_window(band)
-            crop = _crop_window(band, window)
-            crop = crop.resize((crop.width * 2, crop.height * 2), Image.LANCZOS)
-            out = Path(frame_path).with_name(Path(frame_path).stem + "_hud.jpg")
+
+            if reg == "bottom":
+                fx, fy, fw, fh = hud_crop_fraction(portrait)
+                box = (
+                    int(width * fx),
+                    max(content_top, content_top + int(content_height * fy)),
+                    int(width * min(1.0, fx + fw)),
+                    min(content_bottom, content_top + int(content_height * (fy + fh))),
+                )
+                band = img.crop(box)
+                window = (0.0, 1.0) if portrait else choose_hud_window(band)
+                crop = _crop_window(band, window)
+                crop = crop.resize((crop.width * 2, crop.height * 2), Image.LANCZOS)
+                suffix = "_hud.jpg"
+            elif reg == "top":
+                box = (
+                    0,
+                    content_top,
+                    width,
+                    min(content_bottom, content_top + max(1, int(content_height * 0.30))),
+                )
+                crop = img.crop(box)
+                crop = crop.resize((max(1, crop.width * 2), max(1, crop.height * 2)), Image.LANCZOS)
+                suffix = "_top.jpg"
+            elif reg == "center":
+                left = min(width - 1, int(width * 0.20))
+                right = max(left + 1, min(width, int(width * 0.80)))
+                top_y = min(content_bottom - 1, content_top + int(content_height * 0.20))
+                bottom_y = max(top_y + 1, min(content_bottom, content_top + int(content_height * 0.80)))
+                crop = img.crop((left, top_y, right, bottom_y))
+                crop = crop.resize(
+                    (max(1, int(round(crop.width * 1.5))), max(1, int(round(crop.height * 1.5)))),
+                    Image.LANCZOS,
+                )
+                suffix = "_center.jpg"
+            else:
+                if reg == "left":
+                    left = 0
+                    right = max(1, int(width * 0.50))
+                else:
+                    left = min(width - 1, int(width * 0.50))
+                    right = max(left + 1, width)
+                top_y = min(content_bottom - 1, content_top + int(content_height * 0.15))
+                bottom_y = max(top_y + 1, min(content_bottom, content_top + int(content_height * 0.85)))
+                crop = img.crop((left, top_y, right, bottom_y))
+                crop = crop.resize(
+                    (max(1, int(round(crop.width * 1.5))), max(1, int(round(crop.height * 1.5)))),
+                    Image.LANCZOS,
+                )
+                suffix = f"_{reg}.jpg"
+
+            if crop.width < 1 or crop.height < 1:
+                return None
+            out = Path(frame_path).with_name(Path(frame_path).stem + suffix)
             crop.convert("RGB").save(out, quality=90)
             return out
     except Exception:
         return None
+
+
+def crop_hud_frame(frame_path: Path, portrait: bool | None = None) -> Path | None:
+    """从整帧裁出底栏 UI（横屏右下角 / 竖屏底部通栏），放大 2 倍。"""
+    return crop_frame_region(frame_path, region="bottom", portrait=portrait)
 
 
 def _crop_box(image, box: tuple[float, float, float, float]):

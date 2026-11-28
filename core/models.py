@@ -50,6 +50,8 @@ class RawVideoMeta:
     coins: int = 0
     favorites: int = 0
     shares: int = 0
+    cover_url: str = ""
+    pages: list[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -180,6 +182,8 @@ class CleanedVideoBundle:
     subtitle_trust: SubtitleTrust | None = None
     axis_comments: list[CommentEvidence] = field(default_factory=list)
     gameplay: bool = False                  # 是否判定为游戏实况/攻略
+    official_chapters: list[CleanedOutlineItem] = field(default_factory=list)
+    pbp_peaks: list[HighEnergyPoint] = field(default_factory=list)
 
 
 # =====================================================================
@@ -201,3 +205,5 @@ class GatingPlan:
     gameplay: bool = False
     need_hud: bool = False
     hud_max_sheets: int = 6
+    prefer_videoshot: bool = False
+    anchor_timestamps: list[float] = field(default_factory=list)

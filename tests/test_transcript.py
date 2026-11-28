@@ -81,12 +81,73 @@ def test_transcript_store():
     print("  -> 写入/关键词/时间范围/过期/上限均正常")
 
 
+def test_transcript_store_cid_support():
+    print(">>> [测试 3] 分P（cid）隔离存储与旧版 {bvid}.json 读回退...")
+    with tempfile.TemporaryDirectory() as tmp:
+        store = TranscriptStore(Path(tmp), ttl_hours=72, max_entries=10)
+        p1 = TranscriptRecord(
+            bvid="BV1MultiPart",
+            title="合集 P1",
+            source="official",
+            trust="official",
+            duration=120,
+            lines=[TranscriptLine(0, 5, "这里是第一P专属台词")],
+        )
+        p2 = TranscriptRecord(
+            bvid="BV1MultiPart",
+            title="合集 P2",
+            source="asr",
+            trust="ok",
+            duration=180,
+            lines=[TranscriptLine(10, 15, "这里是第二P专属台词")],
+        )
+        store.save(p1, cid=101)
+        store.save(p2, cid=202)
+        assert (Path(tmp) / "BV1MultiPart_101.json").exists()
+        assert (Path(tmp) / "BV1MultiPart_202.json").exists()
+        assert store.has("BV1MultiPart", cid=101)
+        assert store.has("BV1MultiPart", cid=202)
+        assert not store.has("BV1MultiPart", cid=999)
+        assert store.get("BV1MultiPart", cid=101).title == "合集 P1"
+        assert store.get("BV1MultiPart", cid=202).title == "合集 P2"
+        assert len(store.search("BV1MultiPart", keyword="第二P", cid=202)) == 1
+        assert store.search("BV1MultiPart", keyword="第二P", cid=101) == []
+
+        # 旧格式 {bvid}.json 兼容回退
+        legacy = TranscriptRecord(
+            bvid="BV1Legacy",
+            title="旧缓存",
+            source="official",
+            trust="official",
+            duration=90,
+            lines=[TranscriptLine(0, 4, "旧版无 cid 缓存内容")],
+        )
+        store.save(legacy)
+        assert (Path(tmp) / "BV1Legacy.json").exists()
+        assert store.has("BV1Legacy", cid=555), "cid 文件缺失时应回退读取 {bvid}.json"
+        assert store.get("BV1Legacy", cid=555).title == "旧缓存"
+        assert len(store.search("BV1Legacy", keyword="旧版", cid=555)) == 1
+
+        # record.cid 透传
+        p3 = TranscriptRecord(
+            bvid="BV1MultiPart",
+            cid=303,
+            title="合集 P3",
+            lines=[TranscriptLine(0, 2, "第三P内容")],
+        )
+        store.save(p3)
+        assert (Path(tmp) / "BV1MultiPart_303.json").exists()
+        assert store.get("BV1MultiPart", cid=303).title == "合集 P3"
+    print("  -> 分P cid 隔离、旧缓存回退与 record.cid 透传均正常")
+
+
 def run_all_tests():
     print("=" * 48)
     print("开始执行原文缓存与时间点解析单测...")
     print("=" * 48)
     test_timecode()
     test_transcript_store()
+    test_transcript_store_cid_support()
     print("=" * 48)
     print("[PASS] Transcript tests passed successfully!")
     print("=" * 48)

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Sequence
 
@@ -218,3 +219,53 @@ class MediaExtractor:
                 continue
 
         return extracted
+
+    def extract_frame_range(
+        self,
+        video_stream_url: str,
+        start_seconds: float,
+        end_seconds: float,
+        count: int = 4,
+        out_dir: Path | None = None,
+        height: int = 720,
+        referer: str = "https://www.bilibili.com/",
+        user_agent: str = "",
+        cookie: str = "",
+    ) -> list[tuple[Path, float]]:
+        """在时间区间 [start_seconds, end_seconds] 内均匀截取 1~6 帧连续画面。"""
+        if not self._is_allowed_stream_url(video_stream_url):
+            logger.warning("拒绝非 http(s) 的视频流地址，跳过区间截帧")
+            return []
+
+        n = max(1, min(6, int(4 if count is None else count)))
+        start = max(0.0, float(start_seconds))
+        end = max(0.0, float(end_seconds))
+        if end < start:
+            start, end = end, start
+
+        if abs(end - start) < 1e-6:
+            timestamps = [round(start, 2)]
+        elif n == 1:
+            timestamps = [round((start + end) / 2.0, 2)]
+        else:
+            step = (end - start) / (n - 1)
+            raw_ts = [round(start + step * i, 2) for i in range(n)]
+            timestamps = []
+            for ts in raw_ts:
+                if not timestamps or ts != timestamps[-1]:
+                    timestamps.append(ts)
+
+        target_dir = (
+            Path(out_dir)
+            if out_dir is not None
+            else Path(tempfile.gettempdir()) / "bili_watch_range_frames"
+        )
+        return self.extract_frames(
+            video_stream_url,
+            timestamps,
+            target_dir,
+            height=height,
+            referer=referer,
+            user_agent=user_agent,
+            cookie=cookie,
+        )

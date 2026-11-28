@@ -35,5 +35,11 @@ jobs:
         run: python tests/test_web_api.py
       - name: ASR 后处理
         run: python tests/test_asr.py
+      - name: 客户端/凭据/ASR 接口
+        run: python tests/test_client_auth.py
+      - name: 画面采样与视觉裁切
+        run: python tests/test_media_vision.py
+      - name: 主流程集成测试
+        run: python tests/test_main_flow.py
       - name: 仓库一致性
         run: python tests/test_repo_hygiene.py

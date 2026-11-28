@@ -2,7 +2,7 @@
 
 # 逐渐完善的预知眼
 
-**智能清洗 × 双模门控 × 画面证据链 × ASR 补全的 B 站视频理解插件**
+**智能清洗 × 三模门控（纯文本 / 图文混合 / 视觉证据）× 意图驱动 × ASR 补全的 B 站视频理解插件**
 
 [![AstrBot](https://img.shields.io/badge/AstrBot-%3E%3D4.16%2C%3C5-0ea5e9)](https://github.com/AstrBotDevs/AstrBot)
 [![License](https://img.shields.io/badge/License-MIT-22c55e)](LICENSE)
@@ -17,72 +17,75 @@
 
 ## 简介
 
-**逐渐完善的预知眼** 是一个面向 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 的 B 站视频理解插件。它把一条 B 站链接变成一份**客观、结构化、可追溯**的内容报告：先抓取元数据/字幕/弹幕/评论，再按内容特征做**双模门控**——教程攻略类走纯文本极速总结（秒级、零视觉 Token），二次元切片与完整游戏实况走**画面证据链**：一次解码同时产出场景联表与底栏操作栏时间带，交给视觉模型按「画面可复核 / 观众提供 / 推断」三档证据还原内容；没有可信字幕时，按需接入 ASR 补齐台词。
+**逐渐完善的预知眼** 是一个面向 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 的 B 站视频理解插件。它把一条 B 站链接变成一份**客观、结构化、可追溯**的内容报告：先抓取元数据、字幕、官方章节、高能进度条、弹幕与评论，再按内容特征与用户提问做**三模自适应门控**——纯口播教程走**纯文本纲要**（秒级、零视觉 Token），代码/PPT/评测/开箱等依赖画面的字幕视频走**图文混合模式（HYBRID）**（优先用 B 站原生雪碧图零 ffmpeg 轻量看图），二次元切片与完整游戏实况走**视觉证据链**（一次解码同时产出场景联表与底栏操作栏时间带，交给视觉模型按「画面可复核 / 观众提供 / 推断」三档证据还原内容）；没有可信字幕时，按需接入并发分块 ASR 补齐台词。
 
-插件以「工具属性优先」为设计原则：输出高信息密度的 Markdown 报告，不模拟真人语气，不臆测未出现的内容，拿不准的信息一律写入「不确定项」。对完整游戏录像，它宁可明确写「这段操作重建不了」，也不会编造技能轴。
+插件默认以「工具属性优先」输出高信息密度的 Markdown 报告，同时支持通过 `delivery_style` 切换为**跟随主模型人设（`persona`）**或**极简要点速览（`brief`）**；无论哪种风格，拿不准的信息一律写入「不确定项」，绝不编造未出现的操作或台词。
 
-> **English abstract**: An AstrBot plugin for Bilibili video understanding. It cleans subtitles/danmaku/comments/description, picks a processing mode (text outline vs. visual evidence), samples the video in a single ffmpeg pass (scene contact sheets + bottom-HUD timeline strips), optionally transcribes audio via ASR, and delivers a structured, source-grounded report. Every visual claim must map to a timestamped cell; audience-provided rotation notes are quoted separately. Zero heavy third-party dependencies — the Bilibili client is built on the Python standard library.
+> **English abstract**: An AstrBot plugin for Bilibili video understanding. It cleans subtitles, official chapters (`view_points`), high-energy curve (`pbp`), danmaku, comments, and descriptions, then picks a processing mode (pure text outline, lightweight HYBRID sprite-sheet vision, or full visual evidence with single-pass ffmpeg contact sheets + bottom-HUD timeline strips), optionally transcribes audio via concurrent chunked ASR with real segment timestamps, and delivers a grounded report in `tool`, `persona`, or `brief` style. Supports intent-driven questions, multi-video session comparison, region-aware frame inspection (`/看帧`), and a zero-dependency standard-library Bilibili client.
 
 ---
 
 ## 特性
 
-- **双模自适应门控 + 游戏实况分支**：按字幕密度、时间戳目录、弹幕波峰、分区/标签自动选择「纯文本纲要」或「视觉证据」路线；识别为游戏实况时额外生成底栏 HUD 时间带。
-- **单次解码采样**：一次 ffmpeg 连流、一次解码，同时产出场景缩略图与底栏 HUD 原图（374 秒 1080P 实测约 10 秒，接近纯解码耗时）；横屏先取整条底栏，合成时按边缘密度自动选左/中/右窗口，竖屏取底部通栏。替代旧版「每个时间点起一个进程重新连流 seek」，避免 8 次重复连接与首帧抖动，并把证据量从 8 帧提升到数百张。同一视频重复观看直接复用帧缓存。
-- **场景联表**：等宽时间箱选点 + 画面变化分加权，24 帧拼成 16:9 联表，每格标注时间，保证全片覆盖而不是只取打斗段落。
-- **操作轴证据**：底栏时间带按 4×8 格排列，保留费用/技能卡/血条原图；提示词要求每个「可复核操作」都能对上格内时间，读不清就写「不可读」。
-- **字幕可信度校验**：AI 字幕与标题/标签/评论的专有名词零交集时判为疑似错配，不进入分析材料；字幕接口 `wbi/v2` 为空时自动回退 `player/v2`。
-- **评论区文字轴挖掘**：从评论/楼中楼里挑出「文字轴、选牌、费用、时间点」类高信息原文，单独作为「观众提供」证据，注明作者与点赞。
-- **深度清洗管线**：简介广告/引流剥离、野生时间戳目录挖掘、字幕合并去口癖、弹幕密度分桶与梗词云、置顶评论优先。
-- **ASR 分块转录**：长音频按 300 秒分块，单块失败不拖垮整条，时间戳按块偏移合并；支持小米 MiMo 与硅基流动 SenseVoiceSmall。
-- **二次查询**：`bilibili_transcript` 直接检索字幕/ASR 原文；`bilibili_frame` 按时间点返回整帧 + 底栏 UI 裁片，用于追问「这一刻发生了什么」。
-- **30 分钟会话记忆**：看完视频后可直接追问细节，无需二次抓取。
-- **可视化设置页**：在 AstrBot 插件详情页打开「设置」视图，扫码登录、22 项配置、缓存清理、最近观看与运行诊断都在一个页面里；保存后热重载，无需重启。
-- **扫码登录**：管理员发 `/bili登录` 即可扫码绑定 B 站账号，解锁 1080P 截帧与更稳的字幕/评论接口。
-- **零重型依赖**：B 站客户端基于标准库实现（IPv4 强制连接、WBI 动态签名、buvid 指纹、412 退避），不依赖 `bilibili-api` 等第三方包。
-- **并发与频控**：独立线程池 + 信号量限流，支持每日配额、会话冷却、管理员豁免。
+- **三模自适应门控 + 游戏实况优先**：按字幕密度、目录、高能曲线、视觉线索与用户提问自动选择「纯文本纲要 / 图文混合（HYBRID）/ 视觉证据」路线；游戏实况优先判定（即使自带时间轴目录也不会退化为盲看），额外生成底栏 HUD 时间带。
+- **图文混合轻量看图（HYBRID）**：对代码、PPT、评测、开箱、图表、穿搭等依赖画面的字幕视频，或提问含时间点的视频，优先拉取 B 站原生雪碧图（`videoshot`）按锚点裁切拼表，零 ffmpeg 解码即可补齐画面信息。
+- **意图驱动观看**：发链接时直接附带问题或时间点（如 `@bot 看看这个 02:30 的配置表`），插件自动提取提问置顶注入分析提示词，并把提问时间点作为最高优先级的抽帧锚点。
+- **单次解码采样 + 智能选帧**：一次 ffmpeg 连流同时产出场景缩略图与底栏 HUD 原图（374 秒 1080P 实测约 10 秒）；选帧自动惩罚黑屏/过曝转场并向弹幕/高能曲线/官方章节/提问时间点加权；横屏自动按边缘密度选左/中/右窗口，竖屏取底部通栏；多 P 视频按 `{bvid}_{cid}` 独立缓存。
+- **操作轴证据**：底栏时间带按 4×8 格排列，保留费用/技能卡/血条原图；提示词要求每个「可复核操作」都能对上格内时间，读不清就写「不可辨识」。
+- **多源清洗与字幕可信度校验**：合并官方章节（`view_points`）、简介与前 10 条高赞评论野生目录、弹幕与高能进度条（`pbp`）波峰、评论区文字轴；AI 字幕与主题零交集时判为 `suspect` 拦截，字幕接口 `wbi/v2` 为空时自动回退 `player/v2`。
+- **并发分块 ASR 与真实时间戳**：长音频按 300 秒分块并发转录（最多 3 路并发），复用有效磁盘缓存避免重复计费；OpenAI 兼容引擎优先请求 `verbose_json` 保留真实分段时间戳；支持小米 MiMo 与硅基流动 SenseVoiceSmall，且按视频领域隔离专有术语纠偏。
+- **多视频会话记忆与横向对比**：单会话 30 分钟内最多记住最近 5 个视频，支持持续追问细节，也支持直接问「这两个视频哪个更好 / 对比一下」自动注入双视频摘要作答。
+- **区域精查与 `/看帧` 指令**：`bilibili_transcript` 按关键词/时间段检索多 P 原文；`bilibili_frame` 支持本地缓存直命中、区间连拍（`end_time`）、区域放大（`top`/`bottom`/`center`/`left`/`right`）与直接发图；也可用 `/看帧 02:30 [region]` 手动截 1080P 帧发群。
+- **三种交付风格 & 可选附带关键帧**：通过 `delivery_style` 自由切换 `tool`（客观结构化报告）/ `persona`（主模型人设自然改写）/ `brief`（极简要点速览）；可选开启 `send_keyframe_image` 在总结时附带一张代表性关键帧图。
+- **视频级缓存与 Single-Flight**：同视频在 `video_cache_ttl_minutes` 内复用报告，并发重复请求自动合并为单次执行。
+- **可视化设置页**：在 AstrBot 插件详情页打开「设置」视图，扫码登录、26 项配置、密钥显式清空、缓存清理、最近观看与运行诊断都在一个页面里；保存后热重载，无需重启。
+- **扫码登录与完整 Cookie**：管理员发 `/bili登录` 即可扫码绑定 B 站账号，透传 SESSDATA / `bili_jct` / `DedeUserID` 解锁 1080P 与更稳的字幕/评论接口。
+- **零重型依赖**：线程安全可复用 `BiliClient` 基于标准库实现（IPv4 强制连接、5 跳短链追踪、WBI 动态签名、自动 buvid、412 退避），不依赖 `bilibili-api` 等第三方包。
+- **并发与频控**：独立线程池 + 信号量限流，支持每日配额、会话冷却、管理员豁免（仅确认有效视频引用后扣减配额，斜杠指令不重复触发）。
 
 ---
 
 ## 工作原理
 
 ```
-                        用户触发（斜杠指令 / @bot + 链接 / 小程序卡片 / 引用回复）
+                        用户触发（斜杠指令 / @bot + 链接 + 提问 / 小程序卡片 / 引用回复）
                                           │
                                           ▼
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ 1. 采集层 (core/client)                                                       │
-│    • BiliClient：强制 IPv4、WBI 30s 密钥轮转、游客 buvid、412/-352 指数退避      │
-│      —— 取最高可用画质（登录态 1080P）、字幕双接口兜底、评论分页与楼中楼         │
-│    • CardExtractor：穿透 QQ 小程序 Ark 卡片与引用回复链，提取真实 BV 号          │
-│    • MediaExtractor：ffmpeg 抽音轨 / 指定时间点截帧（可保留原始分辨率）           │
+│    • BiliClient：线程安全复用、强制 IPv4、5 跳 b23 跳转、WBI 轮转、自动 buvid  │
+│      —— 1080P 选流、字幕+官方章节 view_points、高能曲线 pbp、原生雪碧图、评论   │
+│    • CardExtractor：穿透 QQ 小程序 Ark 卡片与引用回复链，提取 BV 号并保留 ?p=N │
+│    • MediaExtractor：ffmpeg 抽音轨 / 单帧与区间连拍截帧（保留原始分辨率）       │
 └──────────────────────────────────┬───────────────────────────────────────────┘
                                    ▼
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ 2. 清洗提纯层 (core/cleaner)                                                  │
-│    • text_cleaner：简介去广、时间戳目录挖掘、字幕合并与口癖剔除、评论去噪        │
-│    • danmaku_cleaner：自适应密度分桶，提取高能波峰与梗词云                       │
-│    • asr_cleaner：ASR 幻觉/复读剔除、二次元术语纠偏、按标点断句平摊时间戳        │
-│    • evidence：字幕可信度校验（错配 AI 字幕拦截）、评论区文字轴挖掘、实况识别    │
+│    • text_cleaner：简介去广（16行/1200字）、多源目录挖掘、字幕合并、评论去噪   │
+│    • danmaku_cleaner：弹幕密度分桶 + 高能进度条 pbp 波峰融合、梗词云           │
+│    • asr_cleaner：ASR 幻觉剔除、按领域隔离术语纠偏、支持真实分段时间戳         │
+│    • evidence：字幕可信度校验（错配 AI 字幕拦截）、评论区文字轴挖掘、实况识别   │
 └──────────────────────────────────┬───────────────────────────────────────────┘
                                    ▼
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ 3. 门控路由 (core/gating)                                                     │
-│    ├─ 模式 A：时间戳目录 + 高字速 → 纯文本纲要（3–8s，零视觉 Token）            │
-│    ├─ 模式 B：字幕稀疏 / 弹幕高能 → 场景联表 + 视觉模型观察（10–25s）            │
-│    └─ 游戏实况：在模式 B 基础上追加底栏 HUD 时间带（费用/技能卡/血条）            │
+│ 3. 三模门控路由 (core/gating) + Single-Flight / 视频缓存                      │
+│    ├─ 游戏实况（最高优先级）：场景联表 + 底栏 HUD 操作栏时间带（15–40s）       │
+│    ├─ 模式 A（TEXT_OUTLINE）：纯口播目录 + 高字速 → 纯文本纲要（3–8s）         │
+│    ├─ 模式 C（HYBRID）：视觉线索/提问含时间点 → 字幕 + 雪碧图轻量看图（5–12s） │
+│    └─ 模式 B（VISUAL_MEME）：字幕稀疏/弹幕高能 → 场景联表 + 视觉模型（10–25s） │
 └──────────────────────────────────┬───────────────────────────────────────────┘
                                    ▼
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ 4. 证据与提炼 (core/media + core/perception)                                  │
-│    • sampler：单次 ffmpeg 解码 → 缩略图 + HUD 裁片 → 16:9 联表 / 操作栏时间带    │
-│    • prompt_builder：教程 / 梗向 / 游戏实况三套 System Prompt（证据分级）         │
-│    • session_store：30 分钟会话记忆；transcript_store：72 小时原文缓存           │
-│    • 子代理输出报告 → 注入主模型 → 由主模型以自身人设交付                        │
+│    • sampler：雪碧图裁切 / 单次 ffmpeg 解码、黑帧惩罚 + 锚点选点、区域裁切     │
+│    • prompt_builder：教程 / 混合 / 梗向 / 游戏实况四套 Prompt + 交付风格指令   │
+│    • session_store：30 分钟多视频记忆（5 条/会话）+ 对比；transcript_store：   │
+│      72 小时按 {bvid}_{cid} 隔离原文缓存                                      │
+│    • 子代理提炼事实 → 按 delivery_style 注入主模型 → 交付回复（可附带关键帧）   │
 └──────────────────────────────────────────────────────────────────────────────┘
                                    ▲
                                    │  views/settings（设置页）→ register_web_api
-                                   │  core/web：状态 / 配置保存 / 扫码登录 / 缓存 / 诊断
+                                   │  core/web：状态 / 26 项配置 / 扫码 / 缓存 / 诊断
 ```
 
 **数据流**：`B站 API → CleanedVideoBundle（强类型数据契约）→ GatingPlan → 结构化报告 → 主模型回复`。所有中间产物都有 dataclass 定义（见 `core/models.py`），便于单独测试与替换。
@@ -147,7 +150,7 @@ services:
 插件加载成功时，日志会输出：
 
 ```text
-[预知眼] 插件已加载 (版本 1.1.6，智能清洗与双模门控模式)
+[预知眼] 插件已加载 (版本 1.2.0，智能清洗与双模门控模式)
 ```
 
 同时 AstrBot 会注册三个 LLM 工具：
@@ -200,8 +203,12 @@ Added llm tool: bilibili_frame
 | `hud_sheet_max` | HUD 时间带张数 | int | `6` | 游戏实况底栏时间带最多几张（每张 32 格）；张数越多覆盖越全，视觉 Token 越多。 |
 | `keep_frame_dirs` | 帧缓存保留数 | int | `6` | 保留最近多少个视频的截图缓存。 |
 | `transcript_ttl_hours` | 原文缓存小时 | int | `72` | 字幕/ASR 原文缓存保留时间，供 `bilibili_transcript` 二次查询。 |
+| `delivery_style` | 回复交付风格 | string | `tool` | `tool` 客观结构化报告 / `persona` 跟随主模型人设 / `brief` 极简要点速览。 |
+| `hybrid_visual_enabled` | 图文混合轻量看图 | bool | `true` | 开启后，代码/PPT/评测/开箱等依赖画面的字幕视频也会轻量看图（优先雪碧图）补齐视觉证据。 |
+| `video_cache_ttl_minutes` | 报告缓存分钟 | int | `30` | 同视频解析报告的缓存有效期（分钟），`0` 表示禁用缓存，最大 `1440`（24 小时）。 |
+| `send_keyframe_image` | 自动附带关键帧图 | bool | `false` | 开启后，发送视频总结时自动附带一张最具代表性的关键帧截图。 |
 
-> 上面所有字段都可以在「设置 → 对应分组」里修改；`mimo_base_url`、`siliconflow_base_url`、
+> 上面 26 项字段都可以在「设置 → 对应分组」里修改；`mimo_base_url`、`siliconflow_base_url`、
 > `siliconflow_model` 收在 ASR 分组的「高级选项」里。
 
 ### 环境变量
@@ -242,7 +249,11 @@ Added llm tool: bilibili_frame
   "frame_budget_cap": 36,
   "hud_sheet_max": 6,
   "keep_frame_dirs": 6,
-  "transcript_ttl_hours": 72
+  "transcript_ttl_hours": 72,
+  "delivery_style": "tool",
+  "hybrid_visual_enabled": true,
+  "video_cache_ttl_minutes": 30,
+  "send_keyframe_image": false
 }
 ```
 
@@ -262,9 +273,9 @@ Added llm tool: bilibili_frame
 | 连接与登录 | SESSDATA（手动）、FFmpeg 路径 |
 | 模型与实况 | 视觉子代理 Provider、游戏实况判定 auto/on/off |
 | ASR | 服务商、两家 Key、接口地址/模型、最长转录与分块长度 |
-| 画面证据 | 场景帧上限、HUD 时间带张数、帧缓存保留数 |
-| 交互与频控 | 每日额度、管理员豁免、冷却、回执与催更提示 |
-| 缓存与原文 | 原文缓存时长 |
+| 画面证据 | 图文混合轻量看图开关、场景帧上限、HUD 时间带张数、帧缓存保留数 |
+| 交互与频控 | 回复交付风格、自动附带关键帧图、每日额度、管理员豁免、冷却、回执与催更提示 |
+| 缓存与原文 | 报告缓存时长、原文缓存时长 |
 | 缓存 | 截图/原文/二维码/临时音频的占用与分类清理 |
 | 诊断 | Python/平台/FFmpeg/配置路径/已注册接口、恢复默认 |
 
@@ -285,31 +296,42 @@ Added llm tool: bilibili_frame
 
 | 指令 | 别名 | 权限 | 示例 | 说明 |
 | --- | --- | --- | --- | --- |
-| `/看视频` | `bwatch` | 全员 | `/看视频 BV1xx411c7m9` | 触发完整清洗与双模门控分析。 |
+| `/看视频` | `bwatch` | 全员 | `/看视频 BV1xx411c7m9 02:30讲了啥` | 触发完整清洗与三模门控分析，可附带重点提问。 |
+| `/看帧` | `bframe` | 全员 | `/看帧 02:30 [top\|bottom\|center\|left\|right]` | 从当前会话最近视频截取 1080P 关键帧并直接发图，可指定区域放大。 |
 | `/看主页` | `bup` | 全员 | `/看主页 2` | 查询 UP 主等级、签名、粉丝数与近期投稿。 |
-| `/bili状态` | `bili_status` | 全员 | `/bili状态` | 查看登录态、画质、ASR 与 FFmpeg 状态。 |
+| `/bili状态` | `bili_status` | 全员 | `/bili状态` | 查看登录态、画质、ASR、交付风格、图文混合看图与 FFmpeg 状态。 |
 | `/bili登录` | `bili_login` | 管理员 | `/bili登录` | 申请扫码登录二维码（180 秒有效），成功后解锁 1080P。 |
 | `/bili注销` | `bili_logout` | 管理员 | `/bili注销` | 清除本地扫码凭据，回退游客态。 |
 
 > 唤醒前缀以 AstrBot 全局配置为准（默认 `/`）。指令需在私聊或群内唤醒后发送。
 
-### 自然语言与卡片触发
+### 自然语言、意图驱动与卡片触发
 
-- **`@bot` + 链接**：`@小助手 看看这个 https://www.bilibili.com/video/BV1...`，无需斜杠指令。
-- **小程序卡片**：群友从 B 站 App「分享到 QQ」发出的卡片，或**引用该卡片再 `@bot`**，插件会遍历消息树提取真实 BV 号。
-- **短链**：`https://b23.tv/xxxx` 会自动跟随跳转解析。
+- **`@bot` + 链接 + 提问**：`@小助手 看看这个 https://www.bilibili.com/video/BV1... 02:30 那个跑分表写了什么`，插件会自动剥离链接提取提问与时间点，置顶注入分析提示并优先锚定该时刻抽帧。
+- **小程序卡片**：群友从 B 站 App「分享到 QQ」发出的卡片，或**引用该卡片再 `@bot`**，插件会遍历消息树提取真实 BV 号并保留 `?p=N` 分 P 参数。
+- **短链**：`https://b23.tv/xxxx` 会通过 IPv4 安全重定向（最多 5 跳）解析最终地址与分 P。
 
-### 30 分钟追问
+### 图文混合模式（HYBRID）与交付风格
 
-视频处理完成后，会话记忆保留 30 分钟。期间可直接追问：
+- **图文混合轻量看图（`hybrid_visual_enabled`）**：传统纯文本模式虽然快，但遇到代码演示、PPT、硬件跑分、开箱对比、穿搭/美食等「画面里有关键信息」的字幕视频容易漏掉图表与外观。开启后，插件会在保留完整字幕的同时，优先拉取 B 站原生雪碧图（`videoshot`，无需启动 ffmpeg）按锚点拼出轻量联表交给视觉模型互补分析。纯口播知识类视频仍保持纯文本秒级路线。
+- **回复交付风格（`delivery_style`）**：
+  - `tool`（默认）：客观结构化 Markdown 报告，高信息密度、证据分级；
+  - `persona`：保留事实与证据底线，由主模型按自身人设与群聊口吻自然转述；
+  - `brief`：极简要点速览，适合群聊快速扫一眼核心结论。
+- **自动附带关键帧（`send_keyframe_image`）**：开启后，总结完视频会自动把首张代表性场景图发到群里（默认关闭）。
+
+### 30 分钟多视频追问与横向对比
+
+视频处理完成后，单会话 30 分钟内最多保留**最近 5 条视频**的记忆。期间可直接追问细节或做横向对比：
 
 - 「刚才那个视频里练度要求是啥？」
 - 「UP 主置顶评论写了什么？」
-- 「那个名场面在几分几秒？」
+- 「这两个视频哪个更值得买？对比一下区别」—— 会话中存在 ≥2 条视频时，自动注入双视频摘要供主模型对比。
 
-主模型会基于已提炼的事实作答，不会重复抓取 B 站。
+主模型基于已提炼的事实作答，不会重复抓取 B 站；如果仍需核对细节，主模型还可按需调用：
 
-如果字幕/ASR 原文还在缓存期内，主模型还可以调用 `bilibili_transcript` 直接检索原文（关键词 + 时间范围），以及调用 `bilibili_frame` 取某个时间点的整帧画面与底栏 UI 裁片。
+- `bilibili_transcript`：按关键词或时间范围检索多 P 字幕/ASR 原文；
+- `bilibili_frame`：按单时间点或时间区间（`end_time`）取 1080P 帧与局部放大（`top`/`bottom`/`center`/`left`/`right`），支持本地帧缓存秒级命中或直接发图到聊天（`send_to_chat`）。
 
 ### 完整游戏视频与操作轴
 
@@ -345,24 +367,19 @@ Added llm tool: bilibili_frame
 ### 离线测试（不联网、无需 Key）
 
 ```bash
-python tests/test_cleaners.py    # 清洗、目录挖掘、弹幕分桶、门控路由
-python tests/test_perception.py  # 帧预算、场景选点、字幕可信度、文字轴、联表合成
-python tests/test_transcript.py  # 时间点解析、原文缓存写入/检索/过期
-python tests/test_web.py         # 设置页字段与 schema 一致性、校验、脱敏、缓存清理
-python tests/test_web_api.py     # 设置页 Web API：保存/热重载/扫码/缓存/任务保护
-python tests/test_asr.py         # ASR 幻觉剔除、术语纠偏、时间戳平摊
-python tests/test_repo_hygiene.py# 版本一致性、配置 schema、敏感文件
+python tests/test_cleaners.py     # 清洗、目录挖掘、弹幕/高能曲线、三模门控路由
+python tests/test_perception.py   # 帧预算、场景选点、字幕可信度、文字轴、多视频对比、交付风格
+python tests/test_transcript.py   # 时间点解析、按 cid 隔离的原文缓存写入/检索/过期
+python tests/test_web.py          # 26 项配置 4 处对齐、校验、respect_empty_keys、缓存清理
+python tests/test_web_api.py      # 设置页 Web API：保存/热重载/显式清空/扫码/缓存/任务保护
+python tests/test_asr.py          # ASR 幻觉剔除、领域隔离术语纠偏、分段时间戳
+python tests/test_client_auth.py  # BiliClient 线程安全/b23 跳转/?p=N/原生信号/Cookie/verbose_json
+python tests/test_media_vision.py # 黑帧惩罚/锚点选点、雪碧图裁切、区域裁切、缓存命中、区间连拍
+python tests/test_main_flow.py    # main.py 全链路离线集成（意图/HYBRID/Single-Flight/工具与指令）
+python tests/test_repo_hygiene.py # 版本一致性、配置 schema、敏感文件
 ```
 
-期望输出包含：
-
-```text
-[PASS] All 6 core test cases passed successfully!
-[PASS] All perception tests passed successfully!
-[PASS] Transcript tests passed successfully!
-[PASS] Web settings tests passed successfully!
-[PASS] Web API tests passed successfully!
-```
+> 离线单测通过 `tests/stub/astrbot` 注入最小 `astrbot.api.logger`；发布代码不允许使用 Python 内置 `logging` 回退。
 
 ### 在线联调（需要网络与对应 Key）
 
@@ -381,14 +398,16 @@ python tests/live/test_siliconflow_live.py
 
 | 脚本 | 依赖 | 覆盖范围 |
 | --- | --- | --- |
-| `tests/test_cleaners.py` | 无 | 文本清洗、目录提取、弹幕波峰、双模路由 |
-| `tests/test_perception.py` | Pillow | 帧预算、场景选点、HUD 覆盖与配置、图片降级顺序、竖屏裁切、缓存失效、长字幕抽样、分 P、联表尺寸 |
-
-> 离线单测通过 `tests/stub/astrbot` 注入最小 `astrbot.api.logger`；发布代码不允许使用 Python 内置 `logging` 回退。
-| `tests/test_transcript.py` | 无 | 时间点解析、原文缓存生命周期 |
-| `tests/test_web.py` | 无 | 设置页字段与 schema 一致性、白名单校验、密钥脱敏、缓存安全清理 |
-| `tests/test_web_api.py` | 无 | 设置保存/热重载/扫码登录/缓存清理/任务保护 |
-| `tests/test_asr.py` | 无（MiMo 部分可选） | ASR 后处理、断句、术语纠偏 |
+| `tests/test_cleaners.py` | 无 | 文本清洗、多源目录提取、弹幕/pbp 波峰、三模与游戏优先路由 |
+| `tests/test_perception.py` | Pillow | 帧预算、场景选点、HUD 覆盖与配置、多视频对比、交付风格、联表尺寸 |
+| `tests/test_transcript.py` | 无 | 时间点解析、按 `{bvid}_{cid}` 隔离的原文缓存生命周期 |
+| `tests/test_web.py` | 无 | 26 项字段 4 处对齐、白名单校验、`respect_empty_keys`、密钥脱敏、缓存安全清理 |
+| `tests/test_web_api.py` | 无 | 设置保存/热重载/WebUI 显式清空/扫码登录/缓存清理/任务保护 |
+| `tests/test_asr.py` | 无（MiMo 部分可选） | ASR 后处理、领域隔离术语纠偏、真实分段时间戳 |
+| `tests/test_client_auth.py` | 无 | `up_extractor` 编码、`b23.tv` 重定向、卡片 `?p=N`、并发安全 `BiliClient`、原生信号、ASR `verbose_json` |
+| `tests/test_media_vision.py` | Pillow | 黑帧惩罚/锚点加权选点、雪碧图裁切、`crop_frame_region`、`find_cached_frame`、`extract_frame_range` |
+| `tests/test_main_flow.py` | 无（Pillow 可选） | 意图提取、冷却/配额/斜杠防双触发、Single-Flight、视频缓存、HYBRID/雪碧图、`bilibili_frame`/`/看帧` |
+| `tests/test_repo_hygiene.py` | 无 | 版本一致性、配置 schema 规范、敏感文件拦截 |
 | `tests/live/test_bili_client_live.py` | 网络 | 真实视频元数据、弹幕、评论、字幕抓取 |
 | `tests/live/test_mimo_live.py` | `MIMO_API_KEY` | MiMo ASR 协议握手 |
 | `tests/live/test_siliconflow_live.py` | `SILICONFLOW_API_KEY` | SenseVoiceSmall 多语言转录 |
@@ -414,7 +433,7 @@ B 站对未登录、无设备指纹的高频请求有 IP 级流控。
 
 ### Q3：视频没有字幕，能听懂台词吗？
 
-可以。把 `asr_provider` 设为 `mimo`（中文/方言）或 `siliconflow`（日语/韩语/多语言），并填写对应 Key，插件会在无官方字幕时自动抽音轨转录（单次最长 5 分钟音频）。
+可以。把 `asr_provider` 设为 `mimo`（中文/方言）或 `siliconflow`（日语/韩语/多语言），并填写对应 Key，插件会在无官方字幕（或 AI 字幕疑似错配）时自动抽音轨并发分块转录（默认每块 5 分钟、单视频最长 30 分钟，且优先复用已有原文缓存）。
 
 ### Q4：提示找不到 ffmpeg？
 
@@ -424,7 +443,7 @@ sudo apt update && sudo apt install -y ffmpeg
 # 或在配置项 ffmpeg_path 中填写绝对路径
 ```
 
-视觉截帧与 ASR 抽音轨都依赖 ffmpeg；纯文本模式不依赖。
+完整视觉截帧与 ASR 抽音轨依赖 ffmpeg；纯文本模式与基于 B 站原生雪碧图的图文混合模式（HYBRID）不依赖 ffmpeg。
 
 ### Q5：开启 AstrBot「文本转图片」后，公式/emoji 显示异常？
 
@@ -443,7 +462,7 @@ AstrBot 的 t2i 是独立渲染器，与本插件无关：
 
 ### Q7：为什么有的视频 3 秒就出报告，有的要 20 多秒？
 
-这是双模门控的设计表现：教程/口播类（字幕完整、字速高）走纯文本模式，3–8 秒；二次元切片/手书/无字幕视频走画面证据 + 视觉模型，10–25 秒；游戏实况在同一次解码里额外产出底栏 HUD，约 15–40 秒（同一视频重复观看会复用帧缓存，几乎不再解码）。
+这是三模门控与多级缓存的设计表现：纯口播教程（字幕完整、字速高）走纯文本模式，3–8 秒；代码/PPT/评测等依赖画面的字幕视频走图文混合（HYBRID）雪碧图轻量看图，约 5–12 秒；二次元切片/手书/无字幕视频走完整画面证据 + 视觉模型，10–25 秒；游戏实况额外产出底栏 HUD，约 15–40 秒。同一视频在报告缓存有效期内几乎秒回，重复观看也会复用 `{bvid}_{cid}` 帧缓存与原文缓存。
 
 ---
 
@@ -467,28 +486,33 @@ AstrBot 的 t2i 是独立渲染器，与本插件无关：
 astrbot_plugin_bilibili_watch/
 ├── main.py                    # 插件入口：事件钩子、指令、LLM Tool、编排
 ├── metadata.yaml              # 插件元信息（名称、版本、平台支持）
-├── _conf_schema.json          # WebUI 配置面板 schema（22 项）
+├── _conf_schema.json          # WebUI 配置面板 schema（26 项）
 ├── config.example.json        # 独立配置文件模板
 ├── views/settings/            # 可视化设置页（index.html / app.js / style.css）
 ├── .astrbot-plugin/i18n/      # 视图标题与描述（zh-CN / en-US）
 ├── core/
 │   ├── config.py              # 分层配置（WebUI > config.json > 环境变量）
 │   ├── models.py              # 强类型数据契约
-│   ├── client/                # B 站客户端、卡片解析、媒体抽帧
-│   ├── cleaner/               # 文本/弹幕/字幕/ASR 清洗与编排
-│   ├── gating/                # 双模门控 + 游戏实况分支
-│   ├── media/                 # 单次解码采样、帧预算、场景选点、联表合成
-│   ├── asr/                   # ASR 引擎抽象与两家实现
+│   ├── client/                # 线程安全 B 站客户端、卡片解析、媒体抽帧与区间连拍
+│   ├── cleaner/               # 文本/弹幕/高能曲线/字幕/ASR 清洗与编排
+│   ├── gating/                # 三模门控（纯文本 / 图文混合 / 视觉 + 游戏实况优先）
+│   ├── media/                 # 雪碧图裁切、单次解码采样、智能选点、区域裁切、联表合成
+│   ├── asr/                   # ASR 引擎抽象与两家实现（支持 verbose_json 时间戳）
 │   ├── auth/                  # 扫码登录与凭据持久化
-│   ├── perception/            # Prompt、字幕可信度、文字轴、会话/原文缓存
+│   ├── perception/            # Prompt、交付风格、字幕可信度、多视频会话/分 P 原文缓存
 │   ├── web/                   # 设置页后端：字段规格、校验、缓存、Web API
 │   └── utils/                 # 时间点解析等无依赖小工具
 ├── tests/
-│   ├── test_cleaners.py       # 离线单测
-│   ├── test_perception.py     # 离线单测
-│   ├── test_transcript.py     # 离线单测
-│   ├── test_web.py            # 设置页字段/校验/缓存
-│   ├── test_asr.py            # 离线单测
+│   ├── test_cleaners.py       # 清洗与三模门控离线单测
+│   ├── test_perception.py     # 视觉证据/多视频对比/交付风格离线单测
+│   ├── test_transcript.py     # 原文缓存离线单测
+│   ├── test_web.py            # 设置页字段/校验/缓存离线单测
+│   ├── test_web_api.py        # Web API 离线单测
+│   ├── test_asr.py            # ASR 清洗离线单测
+│   ├── test_client_auth.py    # B 站客户端/鉴权/ASR 引擎离线单测
+│   ├── test_media_vision.py   # 选帧/雪碧图/区域裁切/区间连拍离线单测
+│   ├── test_main_flow.py      # main.py 全链路集成离线单测
+│   ├── test_repo_hygiene.py   # 仓库一致性检查
 │   └── live/                  # 需要网络/Key 的联调脚本
 └── .github/workflows/ci.yml   # 离线测试 CI
 ```

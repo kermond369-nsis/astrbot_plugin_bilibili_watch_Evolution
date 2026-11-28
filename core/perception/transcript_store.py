@@ -27,9 +27,10 @@ class TranscriptRecord:
     duration: float = 0.0
     lines: list[TranscriptLine] = field(default_factory=list)
     updated_at: float = 0.0
+    cid: int = 0
 
     def to_dict(self) -> dict:
-        return {
+        data = {
             "bvid": self.bvid,
             "title": self.title,
             "source": self.source,
@@ -38,6 +39,9 @@ class TranscriptRecord:
             "updated_at": self.updated_at,
             "lines": [[line.start, line.end, line.text] for line in self.lines],
         }
+        if self.cid:
+            data["cid"] = int(self.cid)
+        return data
 
     @classmethod
     def from_dict(cls, data: dict) -> "TranscriptRecord":
@@ -54,6 +58,7 @@ class TranscriptRecord:
             duration=float(data.get("duration") or 0),
             lines=lines,
             updated_at=float(data.get("updated_at") or 0),
+            cid=int(data.get("cid") or 0),
         )
 
 
@@ -63,23 +68,28 @@ class TranscriptStore:
         self.ttl_seconds = max(1, int(ttl_hours)) * 3600
         self.max_entries = max(1, int(max_entries))
 
-    def _path(self, bvid: str) -> Path:
+    def _path(self, bvid: str, cid: int = 0) -> Path:
         safe = "".join(ch for ch in bvid if ch.isalnum() or ch in "-_") or "unknown"
+        cid_int = int(cid or 0)
+        if cid_int > 0:
+            return self.root / f"{safe}_{cid_int}.json"
         return self.root / f"{safe}.json"
 
-    def save(self, record: TranscriptRecord) -> None:
+    def save(self, record: TranscriptRecord, cid: int = 0) -> None:
         if not record.bvid or not record.lines:
             return
         self.root.mkdir(parents=True, exist_ok=True)
         record.updated_at = time.time()
-        path = self._path(record.bvid)
+        effective_cid = int(cid or record.cid or 0)
+        if effective_cid > 0:
+            record.cid = effective_cid
+        path = self._path(record.bvid, effective_cid)
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(record.to_dict(), ensure_ascii=False), encoding="utf-8")
         tmp.replace(path)
         self.cleanup()
 
-    def get(self, bvid: str) -> TranscriptRecord | None:
-        path = self._path(bvid)
+    def _read_path(self, path: Path) -> TranscriptRecord | None:
         if not path.exists():
             return None
         try:
@@ -91,8 +101,16 @@ class TranscriptStore:
             return None
         return record
 
-    def has(self, bvid: str) -> bool:
-        return self.get(bvid) is not None
+    def get(self, bvid: str, cid: int = 0) -> TranscriptRecord | None:
+        cid_int = int(cid or 0)
+        if cid_int > 0:
+            cid_path = self._path(bvid, cid_int)
+            if cid_path.exists():
+                return self._read_path(cid_path)
+        return self._read_path(self._path(bvid, 0))
+
+    def has(self, bvid: str, cid: int = 0) -> bool:
+        return self.get(bvid, cid=cid) is not None
 
     def search(
         self,
@@ -101,8 +119,9 @@ class TranscriptStore:
         start: float = 0.0,
         end: float | None = None,
         limit: int = 30,
+        cid: int = 0,
     ) -> list[TranscriptLine]:
-        record = self.get(bvid)
+        record = self.get(bvid, cid=cid)
         if not record:
             return []
         end = float(end) if end is not None else float("inf")

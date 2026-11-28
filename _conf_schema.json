@@ -135,5 +135,30 @@
     "description": "原文缓存小时",
     "default": 72,
     "hint": "字幕/ASR 原文在磁盘保留多少小时，供 bilibili_transcript 二次查询；过期自动清理。"
+  },
+  "delivery_style": {
+    "type": "string",
+    "description": "回复交付风格",
+    "options": ["tool", "persona", "brief"],
+    "default": "tool",
+    "hint": "tool=客观结构化报告；persona=跟随主模型人设自然改写；brief=极简要点速览。"
+  },
+  "hybrid_visual_enabled": {
+    "type": "bool",
+    "description": "图文混合轻量看图",
+    "default": true,
+    "hint": "开启后，代码/PPT/评测/开箱等依赖画面的字幕视频也会轻量看图补齐视觉证据。"
+  },
+  "video_cache_ttl_minutes": {
+    "type": "int",
+    "description": "报告缓存分钟",
+    "default": 30,
+    "hint": "同视频解析报告的缓存有效期（分钟），0 表示禁用缓存，最大 1440（24 小时）。"
+  },
+  "send_keyframe_image": {
+    "type": "bool",
+    "description": "自动附带关键帧图",
+    "default": false,
+    "hint": "开启后，发送视频总结时自动附带一张最具代表性的关键帧截图。"
   }
 }

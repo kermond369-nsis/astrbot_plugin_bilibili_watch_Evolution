@@ -56,18 +56,19 @@ def parse_timestamp_to_seconds(ts_str: str) -> float | None:
     return None
 
 
-def clean_description(desc: str, max_lines: int = 8) -> str:
+def clean_description(desc: str, max_lines: int = 16, max_chars: int = 1200) -> str:
     """清洗视频简介：
 
     1. 剥离网址、群号、商务合作、免责声明等推广垃圾；
     2. 过滤纯话题 Tag 堆砌；
-    3. 截取前排真正说明视频内容的有效文本。
+    3. 截取前排真正说明视频内容的有效文本（最多 max_lines 行且不超过 max_chars 字）。
     """
     if not desc:
         return ""
 
     lines = [line.strip() for line in desc.splitlines()]
     clean_lines: list[str] = []
+    total_chars = 0
 
     for line in lines:
         if not line:
@@ -89,7 +90,15 @@ def clean_description(desc: str, max_lines: int = 8) -> str:
         if line_no_url.startswith("#") and line_no_url.count("#") >= 3:
             continue
 
+        sep = 1 if clean_lines else 0
+        if max_chars > 0 and total_chars + sep + len(line_no_url) > max_chars:
+            remaining = max_chars - total_chars - sep
+            if remaining >= 20:
+                clean_lines.append(line_no_url[: remaining - 1].rstrip() + "…")
+            break
+
         clean_lines.append(line_no_url)
+        total_chars += sep + len(line_no_url)
         if len(clean_lines) >= max_lines:
             break
 

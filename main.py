@@ -38,9 +38,12 @@ from core.auth.qr_login import BiliQrLoginService
 
 from core.asr.engine_mimo import MimoASREngine
 from core.asr.engine_openai_compatible import OpenAICompatibleASREngine
-from core.cleaner.asr_cleaner import convert_asr_text_to_subtitles
+from core.cleaner.asr_cleaner import (
+    convert_asr_segments_to_subtitles,
+    convert_asr_text_to_subtitles,
+)
 from core.cleaner.pipeline import run_clean_pipeline
-from core.client.bili_client import BiliClient
+from core.client.bili_client import BiliClient, extract_page_number
 from core.client.card_extractor import extract_bilibili_card_url
 from core.client.media_extractor import MediaExtractor
 from core.client.up_extractor import fetch_up_profile, normalize_up_query
@@ -53,8 +56,11 @@ from core.media.sampler import (
     cleanup_old_frames,
     compose_contact_sheet,
     compose_hud_sheet,
+    crop_frame_region,
     crop_hud_frame,
+    find_cached_frame,
     sample_stream,
+    sample_videoshot,
 )
 from core.models import (
     CleanedVideoBundle,
@@ -68,6 +74,7 @@ from core.perception.prompt_builder import (
     EvidenceBundle,
     SheetInfo,
     build_analysis_input,
+    build_delivery_instruction,
     fallback_image_indices,
     pick_system_prompt,
 )
@@ -81,8 +88,44 @@ from core.utils.timecode import format_time_point, parse_time_point
 from core.web.api import PluginWebAPI
 
 PLUGIN_NAME = "astrbot_plugin_bilibili_watch"
-PLUGIN_VERSION = "1.1.6"  # 与 metadata.yaml 保持一致
+PLUGIN_VERSION = "1.2.0"  # 与 metadata.yaml 保持一致
 LOG = "[预知眼]"
+
+_SLASH_COMMAND_PREFIXES = (
+    "/看视频",
+    "/bwatch",
+    "/看主页",
+    "/bup",
+    "/看帧",
+    "/bframe",
+    "/bili",
+)
+_PLUGIN_COMMAND_NAMES = frozenset(
+    {
+        "看视频",
+        "bwatch",
+        "看主页",
+        "bup",
+        "看帧",
+        "bframe",
+        "bili登录",
+        "bili_login",
+        "bili注销",
+        "bili_logout",
+        "bili状态",
+        "bili_status",
+    }
+)
+_CMD_PREFIX_RE = re.compile(
+    r"^\s*/?(?:看视频(?=\s|https?://|BV|av|$)|bwatch\b)\s*",
+    re.IGNORECASE,
+)
+_URL_STRIP_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_ID_STRIP_RE = re.compile(
+    r"(?:BV[0-9A-Za-z]{10}|(?<![0-9A-Za-z_])av\d+)(?:\?(?:p|page)=\d+)?",
+    re.IGNORECASE,
+)
+_VALID_FRAME_REGIONS = ("none", "bottom", "top", "center", "left", "right")
 
 # 运行时数据统一放在 AstrBot 标准插件数据目录：data/plugin_data/<插件名>
 # （凭据、ASR 缓存音频、关键帧截图都写到这里，便于用户备份/迁移/审计）
@@ -115,6 +158,10 @@ class BilibiliWatchPlugin(Star):
         self._pending_triggers: dict[str, dict] = {}
         self._cooldown: dict[str, float] = {}
         self._user_quota: dict[str, tuple[str, int]] = {}
+        self._bili_client: BiliClient | None = None
+        self._bili_client_sig: tuple[str, str, str] | None = None
+        self._video_cache: dict[str, tuple[float, str, CleanedVideoBundle, list[str]]] = {}
+        self._inflight: dict[str, asyncio.Future] = {}
 
         # 独立线程池，完全不阻塞 AstrBot 事件循环
         self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="bili-watch")
@@ -134,7 +181,7 @@ class BilibiliWatchPlugin(Star):
         )
         self._web_api.register(context)
 
-        logger.info(f"{LOG} 插件已加载 (版本 {PLUGIN_VERSION}，智能清洗与双模门控模式)")
+        logger.info(f"{LOG} 插件已加载 (版本 {PLUGIN_VERSION}，智能清洗与三模门控模式)")
 
     async def terminate(self) -> None:
         try:
@@ -143,6 +190,8 @@ class BilibiliWatchPlugin(Star):
             pass
         self._active_jobs.clear()
         self._pending_triggers.clear()
+        self._video_cache.clear()
+        self._inflight.clear()
         logger.info(f"{LOG} 插件已卸载")
 
     # -- 辅助工具 -----------------------------------------------------
@@ -153,10 +202,64 @@ class BilibiliWatchPlugin(Star):
             self._executor, functools.partial(func, *args, **kwargs)
         )
 
+    @staticmethod
+    def _cache_key(meta) -> str:
+        """多 P 隔离键：{bvid}_{cid}。"""
+        return f"{meta.bvid}_{meta.cid}"
+
+    @staticmethod
+    def _flight_key(
+        bvid: str,
+        cid: int,
+        question: str,
+        gameplay_mode: str,
+        hybrid_enabled: bool,
+    ) -> str:
+        q_norm = re.sub(r"\s+", " ", (question or "").strip()).lower()
+        return (
+            f"{(bvid or '').upper()}|{int(cid or 0)}|{q_norm}|"
+            f"{(gameplay_mode or 'auto').strip().lower()}|{int(bool(hybrid_enabled))}"
+        )
+
+    @staticmethod
+    def _extract_user_question(text: str, ref: str = "") -> str:
+        """从用户消息中剥离命令前缀、URL、BV/av 号后提取有效提问文本。"""
+        raw = (text or "").strip()
+        if not raw:
+            return ""
+        cleaned = _CMD_PREFIX_RE.sub("", raw)
+        cleaned = _URL_STRIP_RE.sub(" ", cleaned)
+        cleaned = _ID_STRIP_RE.sub(" ", cleaned)
+        if ref:
+            base_ref = ref.split("?", 1)[0].strip()
+            cleaned = re.sub(re.escape(ref), " ", cleaned, flags=re.IGNORECASE)
+            if base_ref:
+                cleaned = re.sub(re.escape(base_ref), " ", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip(" \t\r\n,，.。:：;；-—|/")
+        meaningful = re.sub(r"[\s\W_]+", "", cleaned)
+        if len(cleaned) < 2 or len(meaningful) < 2:
+            return ""
+        return cleaned[:300]
+
     def _get_bili_client(self) -> BiliClient:
-        # 优先级：已扫码的本地持久化凭据 > WebUI/config.json/环境变量传入的凭据
+        """复用线程安全的 BiliClient，仅在登录凭据变更时重建。"""
         sessdata = self._cred_manager.get_sessdata() or self.cfg.sessdata
-        return BiliClient(sessdata=sessdata)
+        bili_jct = self._cred_manager.get_bili_jct()
+        dedeuserid = self._cred_manager.get_dedeuserid()
+        sig = (sessdata, bili_jct, dedeuserid)
+        if self._bili_client is not None and self._bili_client_sig == sig:
+            return self._bili_client
+        extra = {
+            k: v
+            for k, v in self._cred_manager.as_cookie_dict().items()
+            if k != "SESSDATA"
+        }
+        self._bili_client = BiliClient(
+            sessdata=sessdata,
+            extra_cookies=extra or None,
+        )
+        self._bili_client_sig = sig
+        return self._bili_client
 
     def _get_asr_engine(self):
         provider = self.cfg.asr_provider.lower()
@@ -235,18 +338,23 @@ class BilibiliWatchPlugin(Star):
         """自然语言触发：@bot 带有 B 站链接时登记任务。"""
         if not getattr(event, "is_at_or_wake_command", False):
             return
+        text = getattr(event, "message_str", "") or ""
+        stripped_lower = text.strip().lower()
+        first_token = stripped_lower.split()[0].lstrip("/") if stripped_lower else ""
+        # 放行显式指令（含无前导斜杠的 @bot 看视频 BV1...），避免与 cmd_watch 等重复触发或重复扣配额
+        if any(stripped_lower.startswith(cmd) for cmd in _SLASH_COMMAND_PREFIXES) or (
+            first_token in _PLUGIN_COMMAND_NAMES
+        ):
+            return
+
         umo = event.unified_msg_origin
         if umo in self._active_jobs or umo in self._pending_triggers:
             return
-        if not self._cooldown_ok(umo):
-            return
 
-        text = getattr(event, "message_str", "") or ""
         client = self._get_bili_client()
-        # b23.tv 短链需要真实网络跳转，放线程池执行，避免阻塞事件循环
+        # 先确认存在有效 B 站链接/卡片，再触发冷却与配额校验
         ref = await self._run_in_pool(client.resolve_ref, text)
         if not ref.startswith("BV") and not ref.lower().startswith("av"):
-            # 尝试从小程序卡片或引用回复链中解析
             card_url = extract_bilibili_card_url(event)
             if card_url:
                 ref = await self._run_in_pool(client.resolve_ref, card_url)
@@ -255,12 +363,16 @@ class BilibiliWatchPlugin(Star):
         if not ref.startswith("BV") and not ref.lower().startswith("av"):
             return
 
+        if not self._cooldown_ok(umo):
+            return
+
         if not self._quota_ok(event):
             await event.send(MessageChain([Plain("今天看视频的次数用完啦，明天再来找我吧！")]))
             event.stop_event()
             return
 
-        self._pending_triggers[umo] = {"ref": ref}
+        question = self._extract_user_question(text, ref)
+        self._pending_triggers[umo] = {"ref": ref, "question": question}
 
     # -- 核心处理与主模型注入 -----------------------------------------
 
@@ -283,6 +395,7 @@ class BilibiliWatchPlugin(Star):
 
         # 开始处理新视频
         ref = pending["ref"]
+        question = str(pending.get("question") or "")
         job = ActiveJob(started=time.monotonic(), stage="拉取数据", bvid=ref)
         self._active_jobs[umo] = job
 
@@ -295,23 +408,39 @@ class BilibiliWatchPlugin(Star):
                 pass
 
         try:
-            async with self._semaphore:
-                digest, bundle = await self._process_video_pipeline(job, ref, event)
+            digest, bundle, images = await self._process_video_pipeline(
+                job, ref, event, question=question
+            )
 
             if digest and bundle:
-                # 存入 30 分钟会话记忆 (供后续精准追问使用)
-                self._session_store.put(umo, bundle, digest)
-                # 客观结构化呈现：以「临时附加内容」方式注入，不替换用户原始发言，
-                # 也不会写入会话历史（官方推荐做法）。
-                report = (
-                    f"【视频《{bundle.meta.title}》客观结构化分析报告】\n\n"
-                    f"{digest}\n\n"
-                    "请将上述提炼内容清晰、完整、干练地交付给用户。保持工具属性的严谨与客观，不输出多余的客套、闲聊或口水话。"
+                # 存入 30 分钟会话记忆 (供后续精准追问与跨视频对比使用)
+                self._session_store.put(umo, bundle, digest, frame_paths=images)
+                has_uncertain = any(
+                    token in digest for token in ("不可辨识", "不确定", "不可读")
+                )
+                report = build_delivery_instruction(
+                    self.cfg.delivery_style,
+                    bundle.meta.title,
+                    digest,
+                    question=question,
+                    has_uncertain=has_uncertain,
+                    has_frames=bool(images),
+                    has_transcript=bool(bundle.subtitles),
                 )
                 if not self._inject_temp_context(req, report):
                     req.prompt = report
                 # 本次请求已把视频看完了，摘掉工具避免主模型重复抓一遍
                 self._suppress_watch_tool(req)
+
+                if self.cfg.send_keyframe_image and images:
+                    scene_img = next(
+                        (p for p in images if not Path(p).name.startswith("hud_")),
+                        images[0],
+                    )
+                    try:
+                        await event.send(MessageChain([Image.fromFileSystem(scene_img)]))
+                    except Exception as exc:
+                        logger.warning(f"{LOG} 自动附带关键帧图失败(不影响主流程): {exc}")
             else:
                 note = "（视频内容获取失败，可能触发网络或接口风控，请简要客观地向用户说明）"
                 if not self._inject_temp_context(req, note):
@@ -358,36 +487,150 @@ class BilibiliWatchPlugin(Star):
         except Exception as exc:
             logger.warning(f"{LOG} 移除重复 llm tool 失败(不影响主流程): {exc}")
 
+    def _prune_video_cache(self, ttl_sec: int) -> None:
+        now = time.monotonic()
+        if ttl_sec <= 0:
+            self._video_cache.clear()
+            return
+        expired = [k for k, v in self._video_cache.items() if now - v[0] > ttl_sec]
+        for key in expired:
+            self._video_cache.pop(key, None)
+        if len(self._video_cache) > 50:
+            oldest = sorted(self._video_cache.items(), key=lambda kv: kv[1][0])
+            for key, _ in oldest[: len(self._video_cache) - 50]:
+                self._video_cache.pop(key, None)
+
     async def _process_video_pipeline(
-        self, job: ActiveJob, ref: str, event: AstrMessageEvent
-    ) -> tuple[str, CleanedVideoBundle]:
-        """端到端核心处理流水线：拉取 -> 字幕校验/ASR -> 智能清洗 -> 门控 -> 画面证据 -> 子代理提炼。"""
+        self,
+        job: ActiveJob,
+        ref: str,
+        event: AstrMessageEvent,
+        question: str = "",
+    ) -> tuple[str, CleanedVideoBundle, list[str]]:
+        """端到端核心处理流水线（含视频级缓存与 Single-Flight 并发合并）。"""
         client = self._get_bili_client()
 
-        # 1. 抓取元数据（含分区与标签）
+        # 1. 抓取元数据（含分区、标签、封面、分P列表）
         job.stage = "抓取视频详情"
         meta = await self._run_in_pool(client.get_video_meta, ref)
         job.bvid = meta.bvid
         job.title = meta.title
 
-        # 2. 并发抓取弹幕、评论、字幕
-        job.stage = "抓取弹幕/评论/字幕"
-        danmaku_list, comments, track = await asyncio.gather(
+        flight_key = self._flight_key(
+            meta.bvid,
+            meta.cid,
+            question,
+            self.cfg.gameplay_mode,
+            self.cfg.hybrid_visual_enabled,
+        )
+        ttl_sec = max(0, int(self.cfg.video_cache_ttl_minutes or 0)) * 60
+        self._prune_video_cache(ttl_sec)
+        if ttl_sec > 0:
+            cached = self._video_cache.get(flight_key)
+            if cached is not None and time.monotonic() - cached[0] <= ttl_sec:
+                _, cached_digest, cached_bundle, cached_images = cached
+                logger.info(f"{LOG} 命中视频级缓存 ({meta.bvid} cid={meta.cid})")
+                return cached_digest, cached_bundle, list(cached_images)
+
+        existing = self._inflight.get(flight_key)
+        if existing is not None:
+            job.stage = "等待同视频并发任务"
+            logger.info(f"{LOG} Single-Flight 合并并发请求 ({flight_key})")
+            digest, bundle, images = await asyncio.shield(existing)
+            return digest, bundle, list(images)
+
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future = loop.create_future()
+        self._inflight[flight_key] = future
+
+        def _consume_exception(fut: asyncio.Future) -> None:
+            if not fut.cancelled():
+                try:
+                    fut.exception()
+                except Exception:
+                    pass
+
+        future.add_done_callback(_consume_exception)
+
+        try:
+            async with self._semaphore:
+                result = await self._execute_video_pipeline(
+                    job, client, meta, event, question=question
+                )
+            digest, bundle, images = result
+            if ttl_sec > 0 and digest and not digest.startswith("（"):
+                self._video_cache[flight_key] = (
+                    time.monotonic(),
+                    digest,
+                    bundle,
+                    list(images),
+                )
+                self._prune_video_cache(ttl_sec)
+            if not future.done():
+                future.set_result((digest, bundle, list(images)))
+            return digest, bundle, list(images)
+        except asyncio.CancelledError:
+            if not future.done():
+                future.cancel()
+            raise
+        except BaseException as exc:
+            if not future.done():
+                future.set_exception(exc)
+            raise
+        finally:
+            if not future.done():
+                future.cancel()
+            if self._inflight.get(flight_key) is future:
+                self._inflight.pop(flight_key, None)
+
+    async def _execute_video_pipeline(
+        self,
+        job: ActiveJob,
+        client: BiliClient,
+        meta,
+        event: AstrMessageEvent,
+        question: str = "",
+    ) -> tuple[str, CleanedVideoBundle, list[str]]:
+        """真正执行视频抓取 -> 字幕校验/ASR -> 智能清洗 -> 门控 -> 画面证据 -> 子代理提炼。"""
+        # 2. 并发抓取弹幕、评论、字幕+官方章节、高能进度条曲线
+        job.stage = "抓取弹幕/评论/字幕/高能曲线"
+        danmaku_list, comments, player_extras, pbp_data = await asyncio.gather(
             self._run_in_pool(client.get_danmaku, meta.cid),
             self._run_in_pool(client.get_comments, meta.aid, 40),
-            self._run_in_pool(client.get_subtitle_track, meta.bvid, meta.cid),
+            self._run_in_pool(client.get_player_extras, meta.bvid, meta.cid),
+            self._run_in_pool(client.get_pbp, meta.cid),
         )
+        track, view_points = player_extras
 
-        # 3. 字幕可信度预检：错配字幕或无字幕时，尝试用 ASR 重建口播
+        # 3. 字幕可信度预检：优先复用本地非可疑原文缓存，否则尝试 ASR 重建口播
         stream_info = None
         prefetched_evidence = None
         trust = assess_subtitle_trust(track, meta, comments)
+        extra_text = " ".join(c.content for c in comments[:10])[:800]
         if (not track.items) or trust.level == "suspect":
-            if self.cfg.asr_provider != "none":
+            cached_transcript = await self._run_in_pool(
+                self._transcripts.get, meta.bvid, meta.cid
+            )
+            if (
+                cached_transcript is not None
+                and cached_transcript.trust != "suspect"
+                and cached_transcript.lines
+            ):
+                logger.info(
+                    f"{LOG} 复用本地原文缓存 ({meta.bvid} cid={meta.cid}，{len(cached_transcript.lines)} 句)，跳过 ASR"
+                )
+                track = SubtitleTrack(
+                    items=[
+                        RawSubtitleItem(start=line.start, end=line.end, content=line.text)
+                        for line in cached_transcript.lines
+                    ],
+                    source=cached_transcript.source or "asr",
+                    lang="cached",
+                )
+            elif self.cfg.asr_provider != "none":
                 stream_info = await self._run_in_pool(
                     client.get_stream_info, meta.bvid, meta.cid
                 )
-                extra_text = " ".join(c.content for c in comments[:10])[:800]
                 early_gameplay = is_gameplay(
                     meta, extra_text=extra_text, mode=self.cfg.gameplay_mode
                 )
@@ -439,14 +682,22 @@ class BilibiliWatchPlugin(Star):
             danmaku_list,
             subtitle_track=track,
             gameplay_mode=self.cfg.gameplay_mode,
+            view_points=view_points,
+            pbp_data=pbp_data,
+            extra_text=extra_text,
         )
         await self._save_transcript(bundle)
 
-        # 5. 门控路由裁决
-        plan = self._router.decide(bundle, self.cfg.hud_sheet_max)
+        # 5. 门控路由裁决（注入用户提问与图文混合开关）
+        plan = self._router.decide(
+            bundle,
+            self.cfg.hud_sheet_max,
+            question=question,
+            hybrid_enabled=self.cfg.hybrid_visual_enabled,
+        )
         logger.info(f"{LOG} 门控决策完成 -> 模式: {plan.mode.value} | 理由: {plan.reason}")
 
-        # 6. 画面证据：一次解码同时产出场景联表 + 底栏操作栏时间带
+        # 6. 画面证据：优先 videoshot（HYBRID）或单次解码产出场景联表 + HUD
         images: list[str] = []
         evidence: EvidenceBundle | None = None
         if plan.need_frames:
@@ -465,13 +716,18 @@ class BilibiliWatchPlugin(Star):
 
         # 7. 唤醒模型进行客观事实与结构化提炼
         job.stage = "提炼结构化分析报告"
-        analysis_prompt = build_analysis_input(bundle, plan, evidence=evidence)
+        analysis_prompt = build_analysis_input(
+            bundle, plan, question=question or None, evidence=evidence
+        )
         system_prompt = pick_system_prompt(plan)
 
         provider_id = self.cfg.vision_provider_id
         prompt_for_subset = (
             lambda indices: build_analysis_input(
-                bundle, plan, evidence=evidence.subset(indices)
+                bundle,
+                plan,
+                question=question or None,
+                evidence=evidence.subset(indices),
             )
             if evidence is not None
             else analysis_prompt
@@ -485,12 +741,12 @@ class BilibiliWatchPlugin(Star):
             evidence=evidence,
             prompt_for_subset=prompt_for_subset,
         )
-        return digest, bundle
+        return digest, bundle, images
 
     async def _run_asr(
         self, job: ActiveJob, meta, stream_info, headers: dict | None = None
     ) -> SubtitleTrack:
-        """长音频分块转录：每块独立抽轨 + 独立识别，单块失败不影响其它块。"""
+        """长音频并发分块转录（Semaphore=3）：保留真实段时间戳并按领域隔离术语表。"""
         engine = self._get_asr_engine()
         if engine is None or stream_info is None or not stream_info.audio_url:
             return SubtitleTrack()
@@ -505,7 +761,9 @@ class BilibiliWatchPlugin(Star):
         referer = headers.get("Referer", "https://www.bilibili.com/")
         user_agent = headers.get("User-Agent", "")
         cookie = headers.get("Cookie", "")
-        full_file = PLUGIN_DATA_DIR / "cache" / f"asr_{meta.bvid}_full.mp3"
+        cache_key = self._cache_key(meta)
+        domain_hints = f"{meta.title} {' '.join(meta.tags or [])}".strip()
+        full_file = PLUGIN_DATA_DIR / "cache" / f"asr_{cache_key}_full.mp3"
         use_full = False
 
         # 长音频先整段拉一次，再本地切块；只有整段抽取失败才回到逐块连 CDN
@@ -526,10 +784,13 @@ class BilibiliWatchPlugin(Star):
             if use_full:
                 logger.info(f"{LOG} ASR 整段音频已缓存，后续本地切块（{total}s）")
 
-        try:
-            for offset in range(0, total, chunk):
-                duration = min(chunk, total - offset)
-                cache_file = PLUGIN_DATA_DIR / "cache" / f"asr_{meta.bvid}_{offset}.mp3"
+        asr_sem = asyncio.Semaphore(3)
+        chunk_offsets = list(range(0, total, chunk))
+
+        async def _transcribe_chunk(offset: int) -> tuple[int, list[RawSubtitleItem], bool]:
+            duration = min(chunk, total - offset)
+            cache_file = PLUGIN_DATA_DIR / "cache" / f"asr_{cache_key}_{offset}.mp3"
+            async with asr_sem:
                 if use_full:
                     ok = await self._run_in_pool(
                         self._media_extractor.slice_audio,
@@ -564,34 +825,55 @@ class BilibiliWatchPlugin(Star):
                         timeout=120,
                     )
                 if not ok:
-                    failures += 1
-                    continue
+                    return offset, [], True
                 try:
+                    audio_bytes = cache_file.read_bytes()
                     asr_res = await self._run_in_pool(
                         engine.transcribe,
-                        cache_file.read_bytes(),
+                        audio_bytes,
                         "mp3",
                         "auto",
                         timeout=max(60, min(180, int(duration))),
                     )
-                    text = getattr(asr_res, "text", "") or ""
                 except Exception as exc:
                     logger.warning(f"{LOG} ASR 分块 {offset}s 失败: {exc}")
-                    failures += 1
-                    text = ""
+                    return offset, [], True
                 finally:
                     cache_file.unlink(missing_ok=True)
 
-                if not text:
-                    continue
-                for item in convert_asr_text_to_subtitles(text, float(duration)):
-                    items.append(
-                        RawSubtitleItem(
-                            start=round(item.start + offset, 2),
-                            end=round(item.end + offset, 2),
-                            content=item.content,
-                        )
+                segments = getattr(asr_res, "segments", None) or []
+                if segments:
+                    chunk_items = convert_asr_segments_to_subtitles(
+                        segments,
+                        offset=float(offset),
+                        domain_hints=domain_hints,
                     )
+                    return offset, chunk_items, False
+
+                text = getattr(asr_res, "text", "") or ""
+                if not text:
+                    return offset, [], False
+                chunk_items = [
+                    RawSubtitleItem(
+                        start=round(item.start + offset, 2),
+                        end=round(item.end + offset, 2),
+                        content=item.content,
+                    )
+                    for item in convert_asr_text_to_subtitles(
+                        text, float(duration), domain_hints=domain_hints
+                    )
+                ]
+                return offset, chunk_items, False
+
+        try:
+            results = await asyncio.gather(
+                *(_transcribe_chunk(offset) for offset in chunk_offsets)
+            )
+            results.sort(key=lambda item: item[0])
+            for _offset, chunk_items, failed in results:
+                if failed:
+                    failures += 1
+                items.extend(chunk_items)
         finally:
             full_file.unlink(missing_ok=True)
 
@@ -601,18 +883,109 @@ class BilibiliWatchPlugin(Star):
         logger.info(f"{LOG} ASR 转录完成：{len(items)} 句，失败块 {failures}")
         return SubtitleTrack(items=items, source="asr", lang="auto")
 
+    async def _collect_videoshot_evidence(
+        self,
+        client: BiliClient,
+        meta,
+        workdir: Path,
+        target_count: int,
+        anchor_times: list[float] | None = None,
+        note_prefix: str = "B站原生雪碧图采样（零视频流解码）",
+    ) -> tuple[EvidenceBundle | None, list[str]]:
+        """使用 B 站原生 videoshot 雪碧图快速拼出场景联表，无需拉流与 ffmpeg。"""
+        shot = await self._run_in_pool(client.get_videoshot, meta.bvid, meta.cid)
+        if not shot or not getattr(shot, "ok", False):
+            return None, []
+        sampling = await self._run_in_pool(
+            sample_videoshot,
+            shot,
+            float(meta.duration),
+            workdir,
+            client.request_raw,
+            max(1, int(target_count or 6)),
+            anchor_times or None,
+        )
+        if not sampling.ok:
+            logger.warning(f"{LOG} videoshot 裁切未产出有效帧: {sampling.error}")
+            return None, []
+
+        chosen = sampling.thumbs
+        images: list[str] = []
+        sheets: list[SheetInfo] = []
+        for sheet_no, start in enumerate(range(0, len(chosen), 6), start=1):
+            group = chosen[start : start + 6]
+            path = await self._run_in_pool(
+                compose_contact_sheet,
+                group,
+                workdir / f"videoshot_sheet_{sheet_no:02d}.jpg",
+            )
+            if not path:
+                continue
+            images.append(str(path))
+            sheets.append(
+                SheetInfo(
+                    index=len(images),
+                    kind="scene",
+                    start=group[0].time,
+                    end=group[-1].time,
+                    cells=len(group),
+                    sheet_no=sheet_no,
+                )
+            )
+        if not images:
+            return None, []
+        cleanup_old_frames(
+            PLUGIN_DATA_DIR / "frames",
+            self._cache_key(meta),
+            max_dirs=max(2, self.cfg.keep_frame_dirs),
+        )
+        return (
+            EvidenceBundle(
+                sheets=sheets,
+                frame_times=[s.time for s in chosen],
+                hud_interval=0.0,
+                sample_note=f"{note_prefix}，共 {len(chosen)} 帧。",
+            ),
+            images,
+        )
+
     async def _collect_frame_evidence(
         self, job: ActiveJob, client: BiliClient, meta, plan: GatingPlan, stream_info=None
     ) -> tuple[EvidenceBundle | None, list[str]]:
         """采样并编排证据图。返回 (证据索引, 图片路径列表)，图片顺序与索引一致。"""
+        workdir = PLUGIN_DATA_DIR / "frames" / self._cache_key(meta)
+
+        if getattr(plan, "prefer_videoshot", False):
+            job.stage = "拉取雪碧图轻采样"
+            vs_ev, vs_imgs = await self._collect_videoshot_evidence(
+                client,
+                meta,
+                workdir,
+                plan.target_frame_count or 6,
+                getattr(plan, "anchor_timestamps", None),
+            )
+            if vs_ev is not None and vs_imgs:
+                return vs_ev, vs_imgs
+            logger.info(f"{LOG} videoshot 不可用，回退 ffmpeg 采样")
+
         if stream_info is None:
             stream_info = await self._run_in_pool(client.get_stream_info, meta.bvid, meta.cid)
         if stream_info is None or not stream_info.ok:
-            logger.warning(f"{LOG} 没有可用视频流，跳过画面证据")
+            logger.warning(f"{LOG} 没有可用视频流，尝试 videoshot 兜底")
+            if not getattr(plan, "prefer_videoshot", False):
+                vs_ev, vs_imgs = await self._collect_videoshot_evidence(
+                    client,
+                    meta,
+                    workdir,
+                    plan.target_frame_count or 6,
+                    getattr(plan, "anchor_timestamps", None),
+                    note_prefix="视频流不可用，降级为 B站雪碧图采样",
+                )
+                if vs_ev is not None and vs_imgs:
+                    return vs_ev, vs_imgs
             return None, []
 
         headers = client.media_headers()
-        workdir = PLUGIN_DATA_DIR / "frames" / meta.bvid
         hud_gap = (
             hud_interval(meta.duration, plan.hud_max_sheets or self.cfg.hud_sheet_max, 32)
             if plan.need_hud
@@ -638,16 +1011,20 @@ class BilibiliWatchPlugin(Star):
         )
         if not sampling.ok:
             logger.warning(f"{LOG} 采样失败，回退逐点截帧: {sampling.error}")
-            return await self._fallback_frame_evidence(workdir, meta, plan, stream_info, headers)
+            return await self._fallback_frame_evidence(
+                client, workdir, meta, plan, stream_info, headers
+            )
 
         job.stage = "编排场景联表"
         thumbs = sampling.thumbs
-        changes, _brightness = analyze_changes([s.thumb for s in thumbs])
+        changes, brightness = analyze_changes([s.thumb for s in thumbs])
         selection = select_scene_times(
             [s.time for s in thumbs],
             changes,
             min(plan.target_frame_count or 12, self.cfg.frame_budget_cap),
             meta.duration,
+            brightness=brightness,
+            anchor_times=getattr(plan, "anchor_timestamps", None) or None,
         )
         by_time = {round(s.time, 1): s for s in thumbs}
         chosen = []
@@ -709,7 +1086,9 @@ class BilibiliWatchPlugin(Star):
             )
 
         cleanup_old_frames(
-            PLUGIN_DATA_DIR / "frames", meta.bvid, max_dirs=max(2, self.cfg.keep_frame_dirs)
+            PLUGIN_DATA_DIR / "frames",
+            self._cache_key(meta),
+            max_dirs=max(2, self.cfg.keep_frame_dirs),
         )
         if not images:
             return None, []
@@ -727,40 +1106,57 @@ class BilibiliWatchPlugin(Star):
         )
 
     async def _fallback_frame_evidence(
-        self, workdir: Path, meta, plan: GatingPlan, stream_info, headers: dict
+        self, client: BiliClient, workdir: Path, meta, plan: GatingPlan, stream_info, headers: dict
     ) -> tuple[EvidenceBundle | None, list[str]]:
-        """单次解码不可用时的兜底：按门控时间点逐张截帧，再拼一张联表。"""
+        """单次解码不可用时的兜底：按门控时间点逐张截帧（含 Cookie），失败再降级雪碧图。"""
         timestamps = [t for t in plan.target_frame_timestamps[:12] if 0 < t < meta.duration]
-        if not timestamps:
-            return None, []
-        out_dir = workdir / "fallback"
-        frames = await self._run_in_pool(
-            self._media_extractor.extract_frames,
-            stream_info.video_url,
-            timestamps,
-            out_dir,
-            720,
-            headers.get("Referer", "https://www.bilibili.com/"),
-            headers.get("User-Agent", ""),
-        )
-        if not frames:
-            return None, []
-        samples = [
-            Sample(index=i + 1, time=ts, thumb=path) for i, (path, ts) in enumerate(frames)
-        ]
-        path = await self._run_in_pool(
-            compose_contact_sheet, samples, workdir / "scene_fallback.jpg"
-        )
-        if not path:
-            return None, []
-        return (
-            EvidenceBundle(
-                sheets=[SheetInfo(index=1, kind="scene", start=samples[0].time, end=samples[-1].time, cells=len(samples))],
-                frame_times=[s.time for s in samples],
-                hud_interval=0.0,
-                sample_note="逐点截帧兜底（未启用单次解码采样）",
-            ),
-            [str(path)],
+        if timestamps:
+            out_dir = workdir / "fallback"
+            frames = await self._run_in_pool(
+                self._media_extractor.extract_frames,
+                stream_info.video_url,
+                timestamps,
+                out_dir,
+                720,
+                headers.get("Referer", "https://www.bilibili.com/"),
+                headers.get("User-Agent", ""),
+                headers.get("Cookie", ""),
+            )
+            if frames:
+                samples = [
+                    Sample(index=i + 1, time=ts, thumb=path)
+                    for i, (path, ts) in enumerate(frames)
+                ]
+                path = await self._run_in_pool(
+                    compose_contact_sheet, samples, workdir / "scene_fallback.jpg"
+                )
+                if path:
+                    return (
+                        EvidenceBundle(
+                            sheets=[
+                                SheetInfo(
+                                    index=1,
+                                    kind="scene",
+                                    start=samples[0].time,
+                                    end=samples[-1].time,
+                                    cells=len(samples),
+                                )
+                            ],
+                            frame_times=[s.time for s in samples],
+                            hud_interval=0.0,
+                            sample_note="逐点截帧兜底（未启用单次解码采样）",
+                        ),
+                        [str(path)],
+                    )
+
+        # 最后兜底：尝试 B 站原生雪碧图
+        return await self._collect_videoshot_evidence(
+            client,
+            meta,
+            workdir,
+            plan.target_frame_count or 6,
+            getattr(plan, "anchor_timestamps", None),
+            note_prefix="逐点截帧失败，降级为 B站雪碧图采样",
         )
 
     async def _global_provider(self):
@@ -875,6 +1271,11 @@ class BilibiliWatchPlugin(Star):
     @filter.command("看视频", alias=["bwatch"])
     async def cmd_watch(self, event: AstrMessageEvent):
         """指令触发看视频"""
+        umo = event.unified_msg_origin
+        if umo in self._active_jobs or umo in self._pending_triggers:
+            yield event.plain_result("正在看视频中，请稍候片刻～")
+            return
+
         text = getattr(event, "message_str", "") or ""
         client = self._get_bili_client()
         ref = await self._run_in_pool(client.resolve_ref, text)
@@ -884,16 +1285,103 @@ class BilibiliWatchPlugin(Star):
                 ref = await self._run_in_pool(client.resolve_ref, card_url)
 
         if not ref.startswith("BV") and not ref.lower().startswith("av"):
-            event.should_call_llm(True)
-            yield event.plain_result("用法：/看视频 <B站链接或BV号>")
+            yield event.plain_result("用法：/看视频 <B站链接或BV号> [可选提问]")
+            return
+
+        if not self._cooldown_ok(umo):
+            yield event.plain_result("操作太频繁啦，稍等几秒再看吧～")
             return
 
         if not self._quota_ok(event):
-            event.should_call_llm(True)
             yield event.plain_result("今天的观看次数已用完啦！")
             return
 
-        self._pending_triggers[event.unified_msg_origin] = {"ref": ref}
+        question = self._extract_user_question(text, ref)
+        self._pending_triggers[umo] = {"ref": ref, "question": question}
+        event.should_call_llm(True)
+
+    @filter.command("看帧", alias=["bframe"])
+    async def cmd_frame(self, event: AstrMessageEvent):
+        """查看当前会话最近视频某一时刻的 1080P 画面，可选局部放大区域。"""
+        umo = event.unified_msg_origin
+        record = self._session_store.get(umo)
+        if record is None:
+            yield event.plain_result("最近没有看过的视频；请先让我看一个视频再使用 /看帧。")
+            return
+
+        text = getattr(event, "message_str", "") or ""
+        tokens = text.strip().split()
+        # 去掉指令本身（如 /看帧、/bframe、看帧）
+        args = tokens[1:] if len(tokens) > 1 else []
+        if not args:
+            yield event.plain_result(
+                "用法：/看帧 <时间点(如 02:30 或 90)> [top|bottom|center|left|right]"
+            )
+            return
+
+        time_str = args[0]
+        region = args[1].strip().lower() if len(args) >= 2 else "none"
+        if region not in _VALID_FRAME_REGIONS:
+            yield event.plain_result(
+                "区域参数无效，可选：top / bottom / center / left / right。"
+            )
+            return
+
+        target = parse_time_point(time_str)
+        if target is None:
+            yield event.plain_result("时间点格式不对，请用秒数、mm:ss 或 hh:mm:ss。")
+            return
+
+        meta = record.bundle.meta
+        if meta.duration and target > meta.duration:
+            yield event.plain_result(
+                f"这个视频只有 {meta.duration} 秒，没有 {time_str} 这个时间点。"
+            )
+            return
+
+        workdir = PLUGIN_DATA_DIR / "frames" / self._cache_key(meta)
+        out_dir = workdir / "requested"
+        frame_path: Path | None = None
+        actual = target
+        client = self._get_bili_client()
+        try:
+            info = await self._run_in_pool(client.get_stream_info, meta.bvid, meta.cid)
+            if info and info.ok:
+                headers = client.media_headers()
+                pairs = await self._run_in_pool(
+                    self._media_extractor.extract_frames,
+                    info.video_url,
+                    [target],
+                    out_dir,
+                    1080,
+                    headers.get("Referer", "https://www.bilibili.com/"),
+                    headers.get("User-Agent", ""),
+                    headers.get("Cookie", ""),
+                )
+                if pairs:
+                    frame_path, actual = pairs[0]
+        except Exception as exc:
+            logger.warning(f"{LOG} /看帧 抽帧失败: {exc}")
+
+        if frame_path is None:
+            cached = await self._run_in_pool(find_cached_frame, workdir, target, 2.5)
+            if cached is not None:
+                frame_path, actual = cached
+
+        if frame_path is None:
+            yield event.plain_result("这次没截到图（可能网络/风控），稍后再试。")
+            return
+
+        chain: list = [
+            Plain(f"《{meta.title}》 {format_time_point(actual)} 画面："),
+            Image.fromFileSystem(str(frame_path)),
+        ]
+        if region != "none":
+            cropped = await self._run_in_pool(crop_frame_region, frame_path, region)
+            if cropped is not None:
+                chain.append(Plain(f"\n局部放大（{region}）："))
+                chain.append(Image.fromFileSystem(str(cropped)))
+        await event.send(MessageChain(chain))
 
     @filter.command("看主页", alias=["bup"])
     async def cmd_up(self, event: AstrMessageEvent):
@@ -1008,10 +1496,20 @@ class BilibiliWatchPlugin(Star):
         elif sessdata:
             status_text = "已登录 [来自独立配置/环境变量，解锁 1080P 高清]"
 
+        style_labels = {
+            "tool": "客观结构化报告 (tool)",
+            "persona": "跟随主模型人设 (persona)",
+            "brief": "极简要点速览 (brief)",
+        }
+        style_text = style_labels.get(self.cfg.delivery_style, self.cfg.delivery_style)
+        hybrid_text = "已启用" if self.cfg.hybrid_visual_enabled else "已关闭"
+
         lines = [
             "【逐渐完善的预知眼 系统状态】",
             f"• 登录状态: {status_text}",
             f"• ASR 语音识别: {asr_prov.upper() if asr_prov != 'none' else '已禁用'}",
+            f"• 交付风格: {style_text}",
+            f"• 图文混合看图: {hybrid_text}",
             f"• FFmpeg 状态: {self._media_extractor.get_ffmpeg_exe()}",
         ]
         yield event.plain_result("\n".join(lines))
@@ -1019,24 +1517,29 @@ class BilibiliWatchPlugin(Star):
     # -- LLM Tools ---------------------------------------------------
 
     @filter.llm_tool(name="bilibili_watch")
-    async def tool_watch(self, event: AstrMessageEvent, bvid: str):
+    async def tool_watch(self, event: AstrMessageEvent, bvid: str, question: str = ""):
         """看一个 B 站视频，返回你刚才观看后看到的客观内容。
 
         Args:
             bvid(string): B站 BV 号、av 号或视频链接
+            question(string): 可选；用户针对该视频的重点提问或关注的时间点
         """
         client = self._get_bili_client()
         ref = await self._run_in_pool(client.resolve_ref, bvid)
         if not ref.startswith("BV") and not ref.lower().startswith("av"):
             return "未识别到有效的 B 站视频标识。"
 
+        q_text = (question or "").strip() or self._extract_user_question(bvid, ref)
         job = ActiveJob(started=time.monotonic(), stage="工具处理中", bvid=ref)
         self._active_jobs[event.unified_msg_origin] = job
         try:
-            async with self._semaphore:
-                digest, bundle = await self._process_video_pipeline(job, ref, event)
+            digest, bundle, images = await self._process_video_pipeline(
+                job, ref, event, question=q_text
+            )
             if digest and bundle:
-                self._session_store.put(event.unified_msg_origin, bundle, digest)
+                self._session_store.put(
+                    event.unified_msg_origin, bundle, digest, frame_paths=images
+                )
                 return f"视频《{bundle.meta.title}》的客观结构化提炼报告如下：\n{digest}"
             return "视频处理失败，可能网络或接口风控，请稍后再试。"
         except Exception as exc:
@@ -1047,13 +1550,14 @@ class BilibiliWatchPlugin(Star):
     # -- 原文缓存与二次查询 -------------------------------------------
 
     async def _save_transcript(self, bundle: CleanedVideoBundle) -> None:
-        """把字幕/ASR 原文落盘，供 bilibili_transcript 直接检索。"""
+        """把字幕/ASR 原文按 (bvid, cid) 落盘，供 bilibili_transcript 直接检索。"""
         track = bundle.subtitle_track
         if track is None or not track.items:
             return
         trust = bundle.subtitle_trust.level if bundle.subtitle_trust else "none"
         record = TranscriptRecord(
             bvid=bundle.meta.bvid,
+            cid=bundle.meta.cid,
             title=bundle.meta.title,
             source=track.source,
             trust=trust,
@@ -1064,7 +1568,7 @@ class BilibiliWatchPlugin(Star):
             ],
         )
         try:
-            await self._run_in_pool(self._transcripts.save, record)
+            await self._run_in_pool(self._transcripts.save, record, bundle.meta.cid)
         except Exception as exc:
             logger.warning(f"{LOG} 原文缓存写入失败(不影响主流程): {exc}")
 
@@ -1088,13 +1592,88 @@ class BilibiliWatchPlugin(Star):
             keyword(string): 关键词，留空表示不限
             start(string): 起始时间，秒数或 mm:ss / hh:mm:ss，留空从头
             end(string): 结束时间，格式同上，留空到结尾
-            bvid(string): 可选；不填则用当前会话最近看过的视频
+            bvid(string): 可选；不填则用当前会话最近看过的视频（支持传链接或 BV 号）
             limit(int): 最多返回多少句，默认 20
         """
-        target = (bvid or "").strip() or self._last_video_bvid(event.unified_msg_origin)
+        umo = event.unified_msg_origin
+        raw_bvid = (bvid or "").strip()
+        target = ""
+        cid = 0
+        resolved = ""
+        requested_page = 0
+
+        if raw_bvid:
+            resolved = await self._run_in_pool(self._get_bili_client().resolve_ref, raw_bvid)
+            requested_page = extract_page_number(resolved) or extract_page_number(raw_bvid)
+            target = (resolved.split("?", 1)[0] if resolved else raw_bvid).strip()
+        else:
+            rec = self._session_store.get(umo)
+            if rec:
+                target = rec.bundle.meta.bvid
+                cid = rec.bundle.meta.cid
+
         if not target:
             return "最近没有看过视频；先让我看一个视频，或直接提供 BV 号。"
-        record = await self._run_in_pool(self._transcripts.get, target)
+
+        if not cid:
+            if requested_page > 0:
+                for rec in self._session_store.list_session_videos(umo):
+                    if (
+                        rec.bundle.meta.bvid.upper() == target.upper()
+                        and rec.bundle.meta.page == requested_page
+                    ):
+                        cid = rec.bundle.meta.cid
+                        break
+            else:
+                sess_rec = self._session_store.get(umo, target)
+                if sess_rec:
+                    cid = sess_rec.bundle.meta.cid
+
+        if not cid and requested_page > 0:
+            try:
+                meta = await self._run_in_pool(
+                    self._get_bili_client().get_video_meta, resolved or raw_bvid
+                )
+                if meta and meta.cid:
+                    target = meta.bvid
+                    cid = meta.cid
+            except Exception:
+                pass
+
+        record = await self._run_in_pool(self._transcripts.get, target, cid)
+
+        # 未指定 cid 且 {bvid}.json 不存在时，扫描 transcripts/{bvid}_*.json 或拉取元信息定位 cid
+        if record is None and cid == 0:
+            safe = "".join(ch for ch in target if ch.isalnum() or ch in "-_")
+            if safe and self._transcripts.root.exists():
+                candidates = sorted(
+                    self._transcripts.root.glob(f"{safe}_*.json"),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+                for cand in candidates:
+                    suffix = cand.stem[len(safe) + 1 :]
+                    if suffix.isdigit():
+                        cand_cid = int(suffix)
+                        cand_rec = await self._run_in_pool(
+                            self._transcripts.get, target, cand_cid
+                        )
+                        if cand_rec is not None:
+                            cid = cand_cid
+                            record = cand_rec
+                            break
+            if record is None:
+                try:
+                    meta = await self._run_in_pool(
+                        self._get_bili_client().get_video_meta, resolved or raw_bvid or target
+                    )
+                    if meta and meta.cid:
+                        target = meta.bvid
+                        cid = meta.cid
+                        record = await self._run_in_pool(self._transcripts.get, target, cid)
+                except Exception:
+                    pass
+
         if record is None:
             return (
                 f"没有 {target} 的原文缓存（可能过期，或该视频没有可用字幕/ASR）。"
@@ -1118,6 +1697,7 @@ class BilibiliWatchPlugin(Star):
             start_s or 0.0,
             end_s,
             max(1, min(int(limit or 20), 60)),
+            cid,
         )
         if not hits:
             return "这个范围内没有匹配的原文；可以换关键词，或放宽时间范围。"
@@ -1130,12 +1710,23 @@ class BilibiliWatchPlugin(Star):
         return "\n".join(lines)
 
     @filter.llm_tool(name="bilibili_frame")
-    async def tool_frame(self, event: AstrMessageEvent, time_point: str, bvid: str = ""):
-        """查看最近看过视频的某一帧画面，返回整帧 + 底栏 UI 裁片；用户要看某个时间点的画面时使用。
+    async def tool_frame(
+        self,
+        event: AstrMessageEvent,
+        time_point: str,
+        bvid: str = "",
+        end_time: str = "",
+        region: str = "auto",
+        send_to_chat: bool = False,
+    ):
+        """查看最近看过视频的某一帧或一段连续画面，支持局部放大与直接发送到聊天。
 
         Args:
             time_point(string): 时间点，秒数或 mm:ss / hh:mm:ss
             bvid(string): 可选；不填则用当前会话最近看过的视频
+            end_time(string): 可选；结束时间，传入时截取 [time_point, end_time] 连续多帧并拼成联表
+            region(string): 可选局部放大区域：auto / none / bottom / top / center / left / right
+            send_to_chat(bool): 可选；为 true 时将高清截图直接发送到聊天窗口
         """
         try:
             from mcp.types import CallToolResult, ImageContent, TextContent
@@ -1146,70 +1737,188 @@ class BilibiliWatchPlugin(Star):
             return CallToolResult(content=[TextContent(type="text", text=text)])
 
         umo = event.unified_msg_origin
-        record = self._session_store.get(umo)
-        if record is None:
-            return text_result("最近没有看过的视频；请先让我看一个视频再截图。")
-        meta = record.bundle.meta
         wanted = (bvid or "").strip()
+        wanted_bv = ""
         if wanted:
             ref = await self._run_in_pool(self._get_bili_client().resolve_ref, wanted)
-            if ref and ref.split("?", 1)[0].upper() != meta.bvid.upper():
-                return text_result(f"最近看的是 {meta.bvid}，不是 {wanted}；请先看目标视频。")
+            wanted_bv = (ref.split("?", 1)[0] if ref else wanted).strip()
+
+        record = self._session_store.get(umo, wanted_bv)
+        if record is None:
+            if wanted:
+                return text_result(f"当前会话近期未看过 {wanted}；请先看目标视频再截图。")
+            return text_result("最近没有看过的视频；请先让我看一个视频再截图。")
+
+        meta = record.bundle.meta
         target = parse_time_point(time_point)
         if target is None:
             return text_result("时间点格式不对，请用秒数、mm:ss 或 hh:mm:ss。")
         if meta.duration and target > meta.duration:
             return text_result(f"这个视频只有 {meta.duration} 秒，没有 {time_point} 这个时间点。")
 
-        client = self._get_bili_client()
-        out_dir = PLUGIN_DATA_DIR / "frames" / meta.bvid / "requested"
-        try:
-            info = await self._run_in_pool(client.get_stream_info, meta.bvid, meta.cid)
-            if not info.ok:
-                return text_result("这次没拿到视频流（可能网络/风控），稍后再试。")
-            headers = client.media_headers()
-            pairs = await self._run_in_pool(
-                self._media_extractor.extract_frames,
-                info.video_url,
-                [target],
-                out_dir,
-                1080,
-                headers.get("Referer", ""),
-                headers.get("User-Agent", ""),
-                headers.get("Cookie", ""),
+        req_region = (region or "auto").strip().lower()
+        if req_region == "auto":
+            effective_region = "bottom" if getattr(record.bundle, "gameplay", False) else "none"
+        elif req_region in _VALID_FRAME_REGIONS:
+            effective_region = req_region
+        else:
+            return text_result(
+                "region 参数无效，可选：auto / none / bottom / top / center / left / right。"
             )
-        except Exception as exc:
-            logger.warning(f"{LOG} 按时间点截帧失败: {exc}")
-            return text_result("这次没截到图（可能网络/风控），稍后再试。")
-        if not pairs:
-            return text_result("这个时间点没有截到画面，稍后再试。")
 
-        frame_path, actual = pairs[0]
+        client = self._get_bili_client()
+        workdir = PLUGIN_DATA_DIR / "frames" / self._cache_key(meta)
+        out_dir = workdir / "requested"
+
+        # 区间连续抽帧模式
+        if (end_time or "").strip():
+            end_target = parse_time_point(end_time)
+            if end_target is None:
+                return text_result("end_time 格式不对，请用秒数、mm:ss 或 hh:mm:ss。")
+            if meta.duration:
+                end_target = min(end_target, float(meta.duration))
+            span = abs(end_target - target)
+            burst_count = max(2, min(6, int(round(span / 2.0)) + 1))
+            try:
+                info = await self._run_in_pool(client.get_stream_info, meta.bvid, meta.cid)
+                if not info or not info.ok:
+                    return text_result("这次没拿到视频流（可能网络/风控），稍后再试。")
+                headers = client.media_headers()
+                pairs = await self._run_in_pool(
+                    self._media_extractor.extract_frame_range,
+                    info.video_url,
+                    target,
+                    end_target,
+                    burst_count,
+                    out_dir,
+                    720,
+                    headers.get("Referer", "https://www.bilibili.com/"),
+                    headers.get("User-Agent", ""),
+                    headers.get("Cookie", ""),
+                )
+            except Exception as exc:
+                logger.warning(f"{LOG} 区间连续截帧失败: {exc}")
+                return text_result("这次没截到连续画面（可能网络/风控），稍后再试。")
+            if not pairs:
+                return text_result("这个时间段没有截到画面，稍后再试。")
+
+            samples = [
+                Sample(index=i + 1, time=ts, thumb=path)
+                for i, (path, ts) in enumerate(pairs)
+            ]
+            sheet_path = await self._run_in_pool(
+                compose_contact_sheet,
+                samples,
+                out_dir / f"range_{int(min(target, end_target))}_{int(max(target, end_target))}.jpg",
+            )
+            payloads: list[tuple[str, Path]] = (
+                [("区间连续画面联表", sheet_path)]
+                if sheet_path is not None
+                else [(f"第 {i} 帧（{format_time_point(ts)}）", p) for i, (p, ts) in enumerate(pairs, start=1)]
+            )
+            if send_to_chat:
+                send_path = sheet_path or pairs[0][0]
+                try:
+                    await event.send(MessageChain([Image.fromFileSystem(str(send_path))]))
+                except Exception as exc:
+                    logger.warning(f"{LOG} 发送区间截图到聊天失败: {exc}")
+
+            header_text = (
+                f"{meta.bvid} 在 {format_time_point(min(target, end_target))}–"
+                f"{format_time_point(max(target, end_target))} 连续截取了 {len(pairs)} 帧。"
+            )
+            return self._pack_frame_tool_result(
+                header_text, payloads, CallToolResult, ImageContent, TextContent
+            )
+
+        # 单帧模式：不裁切且不发群时，优先命中本地采样帧缓存
+        frame_path: Path | None = None
+        actual = target
+        if effective_region == "none" and not send_to_chat:
+            cached = await self._run_in_pool(find_cached_frame, workdir, target, 1.5)
+            if cached is not None:
+                frame_path, actual = cached
+
+        if frame_path is None:
+            try:
+                info = await self._run_in_pool(client.get_stream_info, meta.bvid, meta.cid)
+                if info and info.ok:
+                    headers = client.media_headers()
+                    pairs = await self._run_in_pool(
+                        self._media_extractor.extract_frames,
+                        info.video_url,
+                        [target],
+                        out_dir,
+                        1080,
+                        headers.get("Referer", "https://www.bilibili.com/"),
+                        headers.get("User-Agent", ""),
+                        headers.get("Cookie", ""),
+                    )
+                    if pairs:
+                        frame_path, actual = pairs[0]
+            except Exception as exc:
+                logger.warning(f"{LOG} 按时间点截帧失败: {exc}")
+
+        if frame_path is None:
+            cached = await self._run_in_pool(find_cached_frame, workdir, target, 2.5)
+            if cached is not None:
+                frame_path, actual = cached
+
+        if frame_path is None:
+            return text_result("这个时间点没有截到画面（可能网络/风控），稍后再试。")
+
+        if send_to_chat:
+            try:
+                await event.send(MessageChain([Image.fromFileSystem(str(frame_path))]))
+            except Exception as exc:
+                logger.warning(f"{LOG} 发送截图到聊天失败: {exc}")
+
         payloads = [("整帧画面", frame_path)]
-        hud_path = self._crop_hud(frame_path)
-        if hud_path:
-            payloads.append(("底栏 UI 裁片（费用/技能卡/血条）", hud_path))
+        if effective_region != "none":
+            cropped = await self._run_in_pool(
+                crop_frame_region, frame_path, effective_region
+            )
+            if cropped is not None:
+                label = (
+                    "底栏 UI 裁片（费用/技能卡/血条）"
+                    if effective_region == "bottom"
+                    else f"局部放大裁片（{effective_region}）"
+                )
+                payloads.append((label, cropped))
 
+        header_text = (
+            f"{meta.bvid} 在 {format_time_point(actual)} 附近的画面"
+            f"（原片 {format_time_point(target)}）。"
+        )
+        return self._pack_frame_tool_result(
+            header_text, payloads, CallToolResult, ImageContent, TextContent
+        )
+
+    @staticmethod
+    def _pack_frame_tool_result(
+        header_text: str,
+        payloads: list[tuple[str, Path]],
+        call_tool_result_cls,
+        image_content_cls,
+        text_content_cls,
+    ):
         try:
             root = PLUGIN_DATA_DIR.resolve()
-            content = [
-                TextContent(
-                    type="text",
-                    text=f"{meta.bvid} 在 {format_time_point(actual)} 附近的画面（原片 {format_time_point(target)}）。",
-                )
-            ]
+            content = [text_content_cls(type="text", text=header_text)]
             for label, path in payloads:
                 data_path = Path(path).resolve()
                 if not data_path.is_relative_to(root):
                     continue
                 payload = base64.b64encode(data_path.read_bytes()).decode("ascii")
                 mime = "image/png" if data_path.suffix.lower() == ".png" else "image/jpeg"
-                content.append(TextContent(type="text", text=label))
-                content.append(ImageContent(type="image", data=payload, mimeType=mime))
+                content.append(text_content_cls(type="text", text=label))
+                content.append(image_content_cls(type="image", data=payload, mimeType=mime))
+            return call_tool_result_cls(content=content)
         except Exception as exc:
             logger.warning(f"{LOG} 读取截图失败: {exc}")
-            return text_result("读取截图失败，稍后再试。")
-        return CallToolResult(content=content)
+            return call_tool_result_cls(
+                content=[text_content_cls(type="text", text="读取截图失败，稍后再试。")]
+            )
 
     @staticmethod
     def _crop_hud(frame_path: Path) -> Path | None:

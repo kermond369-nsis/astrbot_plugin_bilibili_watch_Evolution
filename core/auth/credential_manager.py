@@ -37,10 +37,32 @@ class CredentialManager:
             self._cached = {}
 
     def get_sessdata(self) -> str:
-        return self._cached.get("sessdata", "").strip()
+        return str(self._cached.get("sessdata") or self._cached.get("SESSDATA") or "").strip()
+
+    def get_bili_jct(self) -> str:
+        return str(self._cached.get("bili_jct") or "").strip()
+
+    def get_dedeuserid(self) -> str:
+        return str(
+            self._cached.get("dedeuserid") or self._cached.get("DedeUserID") or ""
+        ).strip()
 
     def get_refresh_token(self) -> str:
-        return self._cached.get("refresh_token", "").strip()
+        return str(self._cached.get("refresh_token") or "").strip()
+
+    def as_cookie_dict(self) -> dict[str, str]:
+        """以 B 站标准 Cookie 名返回可用登录凭据字典（自动跳过空值）。"""
+        cookies: dict[str, str] = {}
+        sessdata = self.get_sessdata()
+        if sessdata:
+            cookies["SESSDATA"] = sessdata
+        bili_jct = self.get_bili_jct()
+        if bili_jct:
+            cookies["bili_jct"] = bili_jct
+        dedeuserid = self.get_dedeuserid()
+        if dedeuserid:
+            cookies["DedeUserID"] = dedeuserid
+        return cookies
 
     def has_valid_credential(self) -> bool:
         return bool(self.get_sessdata())

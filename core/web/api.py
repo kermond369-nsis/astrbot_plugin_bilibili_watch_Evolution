@@ -67,6 +67,7 @@ class PluginWebAPI:
         self._ffmpeg_cache: tuple[float, dict] | None = None
         self._account_cache: tuple[float, dict] | None = None
         self._cache_cache: tuple[float, dict] | None = None
+        self._cleared_keys: set[str] = set()
         self._registered: list[str] = []
 
     # ------------------------------------------------------------------
@@ -113,7 +114,11 @@ class PluginWebAPI:
         else:
             base = asdict(self.plugin.cfg)
         for item in ALL_FIELDS:
-            base.setdefault(item.key, getattr(self.plugin.cfg, item.key, item.default))
+            cfg_val = getattr(self.plugin.cfg, item.key, item.default)
+            if item.key not in base:
+                base[item.key] = cfg_val
+            elif base[item.key] == "" and item.key not in self._cleared_keys and cfg_val:
+                base[item.key] = cfg_val
         return base
 
     def _config_path(self) -> str:
@@ -258,6 +263,9 @@ class PluginWebAPI:
             "vision_provider_id": cfg.vision_provider_id,
             "vision": vision,
             "gameplay_mode": cfg.gameplay_mode,
+            "delivery_style": cfg.delivery_style,
+            "hybrid_visual_enabled": cfg.hybrid_visual_enabled,
+            "video_cache_ttl_minutes": cfg.video_cache_ttl_minutes,
             "ffmpeg": ffmpeg,
             "cache": cache,
             "quota": {
@@ -299,6 +307,11 @@ class PluginWebAPI:
     async def _persist(self, values: dict) -> dict:
         if not values:
             return self._config_dict()
+        for k, v in values.items():
+            if v == "":
+                self._cleared_keys.add(k)
+            else:
+                self._cleared_keys.discard(k)
         config_obj = getattr(self.plugin, "_plugin_config", None)
         saved: dict
         if config_obj is not None and hasattr(config_obj, "save_config_async"):
@@ -320,7 +333,9 @@ class PluginWebAPI:
             saved = data
 
         # 热重载插件侧配置与依赖对象
-        self.plugin.cfg = AppConfig.load(self.plugin_root, saved)
+        self.plugin.cfg = AppConfig.load(
+            self.plugin_root, saved, respect_empty_keys=self._cleared_keys
+        )
         self.plugin._media_extractor = MediaExtractor(self.plugin.cfg.ffmpeg_path)
         transcripts = getattr(self.plugin, "_transcripts", None)
         if transcripts is not None:

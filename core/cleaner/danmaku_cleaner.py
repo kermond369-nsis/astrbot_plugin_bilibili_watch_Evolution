@@ -130,3 +130,76 @@ def _extract_keywords_from_bin(items: list[RawDanmakuItem], top_k: int = 4) -> l
             freq[text] += 1
 
     return [word for word, _ in freq.most_common(top_k)]
+
+
+def analyze_pbp_peaks(
+    pbp_data: dict | None,
+    duration: int,
+    top_n: int = 6,
+) -> list[HighEnergyPoint]:
+    """解析 B 站高能进度条（PBP）曲线，提取非相邻高能波峰点。"""
+    if not isinstance(pbp_data, dict) or duration <= 0 or top_n <= 0:
+        return []
+
+    events = pbp_data.get("events")
+    if not isinstance(events, dict):
+        return []
+    raw_values = events.get("default")
+    if not isinstance(raw_values, list) or len(raw_values) < 2:
+        return []
+
+    values: list[float] = []
+    for item in raw_values:
+        try:
+            fv = float(item)
+            values.append(fv if math.isfinite(fv) and fv > 0.0 else 0.0)
+        except (TypeError, ValueError):
+            values.append(0.0)
+
+    max_val = max(values, default=0.0)
+    if max_val <= 0.0:
+        return []
+
+    avg_val = sum(values) / len(values)
+    if max_val <= avg_val * 1.05:
+        return []
+
+    try:
+        step_sec = float(pbp_data.get("step_sec") or 0.0)
+    except (TypeError, ValueError):
+        step_sec = 0.0
+    if not math.isfinite(step_sec) or step_sec <= 0.0:
+        step_sec = duration / len(values)
+
+    n = len(values)
+    min_gap_sec = min(12.0, max(step_sec * 2.0, duration * 0.04))
+    min_sep_bins = max(2, int(round(min_gap_sec / max(step_sec, 1e-6))))
+    if n <= top_n * 2:
+        min_sep_bins = 2
+
+    ranked_indices = sorted(range(n), key=lambda i: values[i], reverse=True)
+    selected_indices: list[int] = []
+    peaks: list[HighEnergyPoint] = []
+
+    for idx in ranked_indices:
+        val = values[idx]
+        if val <= avg_val * 1.05:
+            break
+        if any(abs(idx - chosen) < min_sep_bins for chosen in selected_indices):
+            continue
+
+        selected_indices.append(idx)
+        center_time = round(min(float(duration), idx * step_sec + step_sec / 2.0), 1)
+        intensity = round(val / max(avg_val, 1e-6), 2)
+        peaks.append(
+            HighEnergyPoint(
+                time_point=center_time,
+                intensity=intensity,
+                top_keywords=["高能进度条波峰"],
+            )
+        )
+        if len(peaks) >= top_n:
+            break
+
+    peaks.sort(key=lambda p: p.time_point)
+    return peaks

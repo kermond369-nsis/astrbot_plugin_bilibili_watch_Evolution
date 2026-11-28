@@ -180,8 +180,15 @@ GROUPS: tuple[Group, ...] = (
     Group(
         id="evidence",
         title="画面证据",
-        desc="场景联表与底栏 HUD 时间带。帧越多证据越全，视觉 Token 也越多。",
+        desc="图文混合轻量看图、场景联表与底栏 HUD 时间带。帧越多证据越全，视觉 Token 也越多。",
         fields=(
+            Field(
+                key="hybrid_visual_enabled",
+                label="图文混合轻量看图",
+                kind="bool",
+                default=True,
+                hint="开启后，代码/PPT/评测/开箱等依赖画面的字幕视频也会轻量看图补齐视觉证据。",
+            ),
             Field(
                 key="frame_budget_cap",
                 label="场景帧上限",
@@ -217,8 +224,27 @@ GROUPS: tuple[Group, ...] = (
     Group(
         id="interaction",
         title="交互与频控",
-        desc="每日额度、冷却和回复文案。回执与催更提示只影响聊天体验，不影响分析。",
+        desc="回复交付风格、每日额度、冷却和交互文案。回执与催更提示只影响聊天体验，不影响分析。",
         fields=(
+            Field(
+                key="delivery_style",
+                label="回复交付风格",
+                kind="select",
+                default="tool",
+                hint="tool 客观结构化报告；persona 跟随主模型人设自然改写；brief 极简要点速览。",
+                options=(
+                    ("tool", "客观结构化报告"),
+                    ("persona", "跟随主模型人设"),
+                    ("brief", "极简要点速览"),
+                ),
+            ),
+            Field(
+                key="send_keyframe_image",
+                label="自动附带关键帧图",
+                kind="bool",
+                default=False,
+                hint="开启后，发送视频总结时自动附带一张最具代表性的关键帧截图。",
+            ),
             Field(
                 key="user_daily_quota",
                 label="每用户每日次数",
@@ -273,8 +299,18 @@ GROUPS: tuple[Group, ...] = (
     Group(
         id="cache",
         title="缓存与原文",
-        desc="字幕/ASR 原文缓存用于二次查询，过期会自动清理；截图缓存见「缓存与诊断」页。",
+        desc="视频分析报告与字幕/ASR 原文缓存时长，过期会自动清理；截图缓存见「缓存」页。",
         fields=(
+            Field(
+                key="video_cache_ttl_minutes",
+                label="报告缓存时长",
+                kind="int",
+                default=30,
+                hint="同视频解析报告的缓存有效期；0 表示禁用缓存，每次重新解析。",
+                min_value=0,
+                max_value=1440,
+                unit="分钟",
+            ),
             Field(
                 key="transcript_ttl_hours",
                 label="原文缓存时长",

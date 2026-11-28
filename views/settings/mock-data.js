@@ -37,8 +37,9 @@ const GROUPS = [
   {
     id: "evidence",
     title: "画面证据",
-    desc: "场景联表与底栏 HUD 时间带。帧越多证据越全，视觉 Token 也越多。",
+    desc: "图文混合轻量看图、场景联表与底栏 HUD 时间带。帧越多证据越全，视觉 Token 也越多。",
     fields: [
+      { key: "hybrid_visual_enabled", label: "图文混合轻量看图", kind: "bool", hint: "代码/PPT/评测/开箱等依赖画面的字幕视频也会轻量看图补齐视觉证据。", options: [] },
       { key: "frame_budget_cap", label: "场景帧上限", kind: "int", hint: "场景联表最多抽多少帧。", min: 6, max: 48, unit: "帧", options: [] },
       { key: "hud_sheet_max", label: "HUD 时间带张数", kind: "int", hint: "每张 32 格，6 张约覆盖 6 分钟。", min: 1, max: 12, unit: "张", options: [] },
       { key: "keep_frame_dirs", label: "帧缓存保留", kind: "int", hint: "保留最近多少个视频的截图目录。", min: 1, max: 50, unit: "个", options: [] },
@@ -47,8 +48,20 @@ const GROUPS = [
   {
     id: "interaction",
     title: "交互与频控",
-    desc: "每日额度、冷却和回复文案。",
+    desc: "回复交付风格、每日额度、冷却和回复文案。",
     fields: [
+      {
+        key: "delivery_style",
+        label: "回复交付风格",
+        kind: "select",
+        hint: "tool 客观结构化报告；persona 跟随主模型人设；brief 极简要点速览。",
+        options: [
+          { value: "tool", label: "客观结构化报告" },
+          { value: "persona", label: "跟随主模型人设" },
+          { value: "brief", label: "极简要点速览" },
+        ],
+      },
+      { key: "send_keyframe_image", label: "自动附带关键帧图", kind: "bool", hint: "发送视频总结时自动附带一张代表性关键帧截图。", options: [] },
       { key: "user_daily_quota", label: "每用户每日次数", kind: "int", hint: "0 表示不限制。", min: 0, max: 10000, unit: "次", options: [] },
       { key: "quota_exempt_admins", label: "管理员豁免额度", kind: "bool", hint: "管理员不占用每日次数。", options: [] },
       { key: "cooldown_seconds", label: "同会话冷却", kind: "int", hint: "两次请求的最小间隔。", min: 0, max: 3600, unit: "秒", options: [] },
@@ -60,8 +73,9 @@ const GROUPS = [
   {
     id: "cache",
     title: "缓存与原文",
-    desc: "字幕/ASR 原文缓存用于二次查询。",
+    desc: "视频分析报告与字幕/ASR 原文缓存时长，过期自动清理。",
     fields: [
+      { key: "video_cache_ttl_minutes", label: "报告缓存时长", kind: "int", hint: "0 表示禁用缓存，每次重新解析。", min: 0, max: 1440, unit: "分钟", options: [] },
       { key: "transcript_ttl_hours", label: "原文缓存时长", kind: "int", hint: "过期自动清理。", min: 1, max: 720, unit: "小时", options: [] },
     ],
   },
@@ -77,15 +91,19 @@ const VALUES = {
   mimo_base_url: "https://api.xiaomimimo.com/v1",
   siliconflow_base_url: "https://api.siliconflow.cn/v1",
   siliconflow_model: "FunAudioLLM/SenseVoiceSmall",
+  hybrid_visual_enabled: true,
   frame_budget_cap: 36,
   hud_sheet_max: 6,
   keep_frame_dirs: 6,
+  delivery_style: "tool",
+  send_keyframe_image: false,
   user_daily_quota: 20,
   quota_exempt_admins: true,
   cooldown_seconds: 15,
   ack_enabled: true,
   ack_template: "我去看看这个视频，稍等一下～",
   wait_notice_enabled: true,
+  video_cache_ttl_minutes: 30,
   transcript_ttl_hours: 72,
 };
 
@@ -115,6 +133,9 @@ const STATUS = {
   vision_provider_id: "",
   vision: { mode: "global", provider_id: "openai-responses/gemini-3.8-flash-high", model: "gemini-3.8-flash-high" },
   gameplay_mode: "auto",
+  delivery_style: "tool",
+  hybrid_visual_enabled: true,
+  video_cache_ttl_minutes: 30,
   ffmpeg: { path: "ffmpeg", available: true, version: "ffmpeg version 6.0 Copyright (c) 2000-2023 the FFmpeg developers" },
   cache: { total_bytes: 48234496, total_files: 612, frame_videos: 4, transcript_count: 7, items: [] },
   quota: { user_daily_quota: 20, quota_exempt_admins: true, cooldown_seconds: 15 },

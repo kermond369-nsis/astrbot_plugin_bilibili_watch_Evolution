@@ -4,6 +4,53 @@
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-11-28
+
+本版引入**图文混合模式（HYBRID）**、**意图驱动观看**、**多视频会话对比**与**可配置交付风格**，并全面升级 B 站原生信号采集、并发缓存隔离与 WebUI 配置稳定性。插件 ID、既有配置键、数据目录与 Web API 路由均保持向后兼容，4 项新增配置会自动补默认值。
+
+### 新增
+
+- **图文混合模式（`ProcessingMode.HYBRID`）与 B 站原生信号**：
+  - `BiliClient` 新增 `get_player_extras()`（一次请求同时提取字幕与官方章节 `view_points`）、`get_pbp()`（高能进度条曲线）、`get_videoshot()` / `VideoShot`（B 站原生雪碧图）；`get_video_meta()` 补充 `cover_url` 与多 P `pages` 目录。
+  - `core/media/sampler.py` 新增 `sample_videoshot()`，按锚点与均匀覆盖按需下载雪碧图并裁切、过滤黑屏/纯色帧，无需启动 ffmpeg 即可生成联表。
+  - `GatingRouter` 激活 `HYBRID` 路由：代码/PPT/评测/开箱/图表等视觉线索视频或用户提问含时间点时，自动结合字幕与轻量看图（雪碧图优先），并在 `prompt_builder.py` 新增 `HYBRID_EXTRACTOR_SYSTEM_PROMPT`。
+- **意图驱动观看与 3 种交付风格**：
+  - 自动从 `@bot` 消息、`/看视频` 或 `bilibili_watch(..., question="")` 提取用户重点提问与时间点，置顶注入分析提示词并优先锚定选帧；
+  - 新增 `build_delivery_instruction()`，通过 `delivery_style` 支持 `tool`（客观结构化报告）、`persona`（跟随主模型人设）、`brief`（极简要点速览），并在含不确定项或追问细节时引导主模型调用 `bilibili_frame` / `bilibili_transcript`。
+- **多视频会话对比、区域精查与 `/看帧` 指令**：
+  - `SessionStore` 单会话保留最多 5 条近期视频（新增 `get(umo, bvid)`、`list_session_videos(umo)`），收窄追问正则（移除过宽的「多少」）、新增对比意图关键词，支持直接对比多个刚看过的视频；
+  - `core/media/sampler.py` 新增 `crop_frame_region()`（`none`/`bottom`/`top`/`center`/`left`/`right`）与 `find_cached_frame()` 本地缓存直命中；`MediaExtractor` 新增 `extract_frame_range()`（1–6 帧区间连拍）；
+  - `bilibili_frame` 扩展 `end_time`、`region`、`send_to_chat` 参数；新增 `/看帧`（别名 `/bframe`）指令，一键截取 1080P 关键帧或局部放大图直接发群。
+- **4 项新配置与状态透出（总计 26 项）**：
+  - 新增 `delivery_style`、`hybrid_visual_enabled`、`video_cache_ttl_minutes`（0–1440 分钟）、`send_keyframe_image`，全链路对齐 `core/config.py`、`_conf_schema.json`、`config.example.json`、`core/web/spec.py` 与 `views/settings/mock-data.js`；
+  - Web API `get_status()` 新增暴露 `delivery_style`、`hybrid_visual_enabled`、`video_cache_ttl_minutes`；`/bili状态` 同步展示交付风格与图文混合看图状态。
+- **视频级缓存与 Single-Flight 合并**：
+  - 相同视频与参数组合在 `video_cache_ttl_minutes` 有效期内直接复用分析报告，并发请求通过 `_inflight` Future 共享同一次执行，避免重复拉流与重复扣费。
+
+### 改进
+
+- **多 P 缓存隔离**：帧缓存目录与原文缓存统一按 `{bvid}_{cid}` 隔离，分 P 视频不再互相覆盖；`TranscriptStore` 支持 `cid` 维度读写并向后兼容旧 `{bvid}.json` 文件；`bilibili_transcript` 支持传入 URL 或自动匹配当前会话/多 P 缓存。
+- **可复用线程安全 `BiliClient` 与 Cookie 健康检查**：`main.py` 按凭据签名复用单一 `BiliClient` 实例；内部以 `threading.Lock` 保护限速、WBI 密钥轮转与 buvid 初始化，透传 `bili_jct` / `DedeUserID` 等完整 Cookie（`CredentialManager` 新增 `get_bili_jct()`、`get_dedeuserid()`、`as_cookie_dict()`），各数据接口自动 `ensure_buvid()`，并新增 `check_cookie_refresh()`。
+- **并发分块 ASR 与真实时间戳**：ASR 分块转录改为并发执行（`Semaphore(3)`）且优先复用 `TranscriptStore` 有效缓存；OpenAI 兼容引擎请求 `response_format=verbose_json`（遇 400/422 自动回退），解析 `ASRResult.segments` 并通过 `convert_asr_segments_to_subtitles()` 保留真实分段时间戳。
+- **清洗与选帧精度提升**：
+  - `select_scene_times()` 增加黑屏（亮度 <18）/ 过曝（>245）惩罚与锚点时间加权，减少转场黑帧占位；
+  - `clean_description()` 上限放宽至 16 行 / 1200 字；`run_clean_pipeline()` 合并官方 `view_points` 章节、前 10 条非置顶评论野生目录与 `pbp_peaks` 高能波峰，并将评论上下文传入 `is_gameplay()` 保持前后判定一致；
+  - `asr_cleaner.py` 将蔚蓝档案专有术语纠偏限定在对应 `domain_hints`（或空上下文兼容模式），避免误替换其他领域视频的「大招充能」，并支持 `custom_glossary`。
+
+### 修复
+
+- **门控优先级修复**：`GatingRouter.decide()` 改为先判定 `gameplay` 再判定 `has_outline + 高字速`，带时间轴目录的游戏攻略不再被劫持为纯文本盲看模式。
+- **短链 `b23.tv` 与卡片 `?p=N` 修复**：`resolve_ref()` 先提取 `b23.tv` URL 再走 IPv4 安全的 301/302/303/307/308 跳转追踪（最多 5 跳），保留 `?p=N` 并精准提取 `BV`/`av`；`card_extractor` 全路径保留分 P 参数。
+- **UP 主投稿查询修复**：`up_extractor.py` 对 `client.wbi_sign()` 返回的字典先经 `urllib.parse.urlencode()` 编码再拼接 URL。
+- **触发、配额与 `/看视频` 修复**：`on_message_detect` 跳过斜杠指令且仅在确认有效 B 站引用后才执行冷却与配额扣减；修复 `cmd_watch` 中反转的 `should_call_llm` 分支。
+- **降级截帧 Cookie 遗漏**：`_fallback_frame_evidence()` 补传 `Cookie` 请求头，ffmpeg 失败时进一步兜底尝试 `sample_videoshot`。
+- **WebUI 显式清空失效修复**：`AppConfig.load()` 新增 `respect_empty_keys` 参数，`PluginWebAPI._persist()` 跟踪显式置空键 `_cleared_keys` 并在 `_config_dict()` 正确展示 env/`config.json` 生效值；既保持初始 schema 空默认值正常回退，也确保在设置页清空 `vision_provider_id` 或清除密钥（`__clear__`）可靠生效且不因后续保存其他项而复活。
+
+### 测试与文档
+
+- 新增离线测试 `tests/test_client_auth.py`、`tests/test_media_vision.py`、`tests/test_main_flow.py` 并全部接入 `.github/workflows/ci.yml`；扩充 `test_cleaners.py`、`test_perception.py`、`test_transcript.py`、`test_asr.py`、`test_web.py`、`test_web_api.py`。
+- 同步更新 `metadata.yaml` 与 `README.md`（26 项配置、`/看帧` 指令、图文混合模式、意图驱动、多视频对比与交付风格说明）。
+
 ## [1.1.6] - 2026-11-09
 
 本版修复画面证据链的配置接线、降级顺序与缓存失效问题；接口、配置键、数据目录保持兼容。
@@ -204,7 +251,8 @@
 
 - 首次公开版本：双模门控、文本/弹幕/字幕/评论清洗、dHash 关键帧去重、MiMo / SiliconFlow ASR、30 分钟会话记忆、扫码登录解锁 1080P、每日配额与会话冷却、`bilibili_watch` LLM 工具。
 
-[Unreleased]: https://github.com/kermond369-nsis/astrbot_plugin_bilibili_watch_Evolution/compare/v1.1.6...HEAD
+[Unreleased]: https://github.com/kermond369-nsis/astrbot_plugin_bilibili_watch_Evolution/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/kermond369-nsis/astrbot_plugin_bilibili_watch_Evolution/compare/v1.1.6...v1.2.0
 [1.1.6]: https://github.com/kermond369-nsis/astrbot_plugin_bilibili_watch_Evolution/releases/tag/v1.1.6
 [1.1.5]: https://github.com/kermond369-nsis/astrbot_plugin_bilibili_watch_Evolution/releases/tag/v1.1.5
 [1.1.4]: https://github.com/kermond369-nsis/astrbot_plugin_bilibili_watch_Evolution/releases/tag/v1.1.4

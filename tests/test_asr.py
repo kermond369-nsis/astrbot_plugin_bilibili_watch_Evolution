@@ -15,7 +15,11 @@ STUB_ROOT = PROJECT_ROOT / "tests" / "stub"
 if str(STUB_ROOT) not in sys.path:
     sys.path.insert(0, str(STUB_ROOT))
 
-from core.cleaner.asr_cleaner import clean_asr_transcript, convert_asr_text_to_subtitles
+from core.cleaner.asr_cleaner import (
+    clean_asr_transcript,
+    convert_asr_segments_to_subtitles,
+    convert_asr_text_to_subtitles,
+)
 
 
 def test_asr_cleaner_logic():
@@ -44,6 +48,50 @@ def test_asr_text_to_subtitles():
     assert subs[-1].end == 60.0
     assert "爱丽丝" in subs[1].content
     print("  -> ASR 转时间戳字幕通过！")
+
+
+def test_asr_domain_gating_and_custom_glossary():
+    print(">>> [ASR 测试 3] 领域隔离（避免非 BA 视频被误替换）与自定义术语表...")
+    genshin_raw = "这波雷电将军开大招充能循环非常流畅！请不吝点赞谢谢观看！"
+    cleaned_genshin = clean_asr_transcript(genshin_raw, domain_hints="原神 4.8 深渊攻略")
+    assert "大招充能" in cleaned_genshin, f"非 BA 视频不应把“大招充能”改写为 EX技能充能: {cleaned_genshin}"
+    assert "EX技能充能" not in cleaned_genshin
+    assert "请不吝点赞" not in cleaned_genshin
+
+    tech_raw = "这台手机充电很快，大招充能效率测试结果如下。"
+    cleaned_tech = clean_asr_transcript(
+        tech_raw,
+        domain_hints="科技评测 手机续航",
+        custom_glossary={"充能效率": "充电效率"},
+    )
+    assert "EX技能充能" not in cleaned_tech
+    assert "充电效率" in cleaned_tech
+
+    ba_raw = "今天总力赞开大招充能，白子·带扣起手。"
+    cleaned_ba = clean_asr_transcript(ba_raw, domain_hints="蔚蓝档案 总力战一刀")
+    assert "总力战" in cleaned_ba and "EX技能充能" in cleaned_ba and "白子（骑行）" in cleaned_ba
+    print("  -> 非 BA 隔离、BA 领域生效与自定义术语表均通过！")
+
+
+def test_asr_segments_to_subtitles():
+    print(">>> [ASR 测试 4] 带真实时间戳的 ASR segments 转换与 offset 叠加...")
+    segments = [
+        (1.2, 4.5, "大家好，今天测试大招充能速度。"),
+        (5.0, 7.0, "请不吝点赞订阅我的频道谢谢观看"),  # 纯幻觉，应剔除
+        (8.3, 12.6, "这里看下那维来特的输出面板。"),
+    ]
+    items = convert_asr_segments_to_subtitles(
+        segments,
+        offset=60.0,
+        domain_hints="原神 角色测评",
+        custom_glossary={"那维来特": "那维莱特"},
+    )
+    assert len(items) == 2, f"纯幻觉段应被过滤，实际 {len(items)} 条"
+    assert items[0].start == 61.2 and items[0].end == 64.5
+    assert "大招充能" in items[0].content and "EX技能充能" not in items[0].content
+    assert items[1].start == 68.3 and items[1].end == 72.6
+    assert "那维莱特" in items[1].content
+    print("  -> ASR segments 精确时间戳保留与清洗通过！")
 
 
 def test_mimo_connectivity(api_key: str):
@@ -80,6 +128,8 @@ def test_mimo_connectivity(api_key: str):
 if __name__ == "__main__":
     test_asr_cleaner_logic()
     test_asr_text_to_subtitles()
+    test_asr_domain_gating_and_custom_glossary()
+    test_asr_segments_to_subtitles()
     import os
     env_key = os.environ.get("MIMO_API_KEY", "")
     if env_key:
