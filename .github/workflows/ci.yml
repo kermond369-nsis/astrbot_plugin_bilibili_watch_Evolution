@@ -23,23 +23,21 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: 安装测试依赖
         run: python -m pip install --quiet pillow
-      - name: 清洗与门控
-        run: python tests/test_cleaners.py
-      - name: 画面证据与字幕可信度
-        run: python tests/test_perception.py
-      - name: 原文缓存与时间点
-        run: python tests/test_transcript.py
-      - name: 可视化设置页后端
+      - name: B 站协议与采集 (core/bili)
+        run: python tests/test_bili.py
+      - name: 多源清洗/热度/评论/ASR (core/ingest)
+        run: python tests/test_ingest.py
+      - name: 视觉采样/雪碧图/双区 HUD (core/vision)
+        run: python tests/test_vision.py
+      - name: 内容画像与提示词引擎 (core/profiles)
+        run: python tests/test_profiles.py
+      - name: 编排引擎与状态管理 (core/engine)
+        run: python tests/test_engine.py
+      - name: 机器人交互与主入口集成 (core/bot + main)
+        run: python tests/test_bot_main.py
+      - name: 可视化设置页后端 (core/web)
         run: python tests/test_web.py
       - name: 设置页 Web API
         run: python tests/test_web_api.py
-      - name: ASR 后处理
-        run: python tests/test_asr.py
-      - name: 客户端/凭据/ASR 接口
-        run: python tests/test_client_auth.py
-      - name: 画面采样与视觉裁切
-        run: python tests/test_media_vision.py
-      - name: 主流程集成测试
-        run: python tests/test_main_flow.py
-      - name: 仓库一致性
+      - name: 仓库一致性检查
         run: python tests/test_repo_hygiene.py

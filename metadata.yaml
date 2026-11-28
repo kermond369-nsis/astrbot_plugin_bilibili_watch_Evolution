@@ -1,13 +1,15 @@
 name: astrbot_plugin_bilibili_watch
 display_name: 逐渐完善的预知眼
-short_desc: 图文混合与画面证据链的 B 站视频理解插件（意图驱动 / 游戏操作轴 / 多视频对比 / ASR）
+short_desc: v2.0 七分区架构 B 站视频理解插件（四类画像分流 / 零解码雪碧图 / 游戏双带事件 HUD / 置顶附图 / 4 工具）
 desc: >-
-  把一条 B 站链接变成客观、结构化的内容报告：元数据/字幕/弹幕/评论/官方章节/高能进度条深度清洗，
-  野生时间戳目录挖掘与字幕可信度校验，支持纯文本纲要 / 图文混合轻量看图（原生雪碧图优先）/ 视觉证据
-  三模自适应门控；游戏实况额外生成底栏操作栏时间带，按「画面可复核 / 观众提供 / 推断」三档证据还原操作轴。
-  支持意图驱动提问与时间点锚定、30 分钟多视频会话记忆与横向对比、工具报告/人设/极简三种交付风格、
-  `/看帧` 区域精查发图、并发分块 ASR 与可视化设置页（扫码登录、26 项配置、缓存清理与诊断）。
-version: 1.2.0
+  采用 v2.0 七分区清晰架构（bili / ingest / vision / profiles / engine / bot / web），
+  将一条 B 站链接转化为客观、结构化、可复核的内容报告：
+  四类内容画像精准分流——纯口播（speech）零帧极速总结、知识图文（knowledge）零解码雪碧图+pvdata 补图、
+  游戏实况（gameplay）1080P30 分级取流+顶底双区事件 HUD 时间带+置顶练度配装附图、
+  番剧/手书/预告/无字幕（visual_meme）720P30 快解+弹幕/PBP 高能锚点；
+  内置字幕可信度与 AI 字幕纠偏、口播商单跳过、动态时间预算与原文兜底降级、多视频会话对比，
+  并提供 bilibili_watch / bilibili_transcript / bilibili_frame / bilibili_up 四个 LLM 工具与可视化设置页。
+version: 2.0.0
 author: kermond369-nsis
 repo: https://github.com/kermond369-nsis/astrbot_plugin_bilibili_watch_Evolution
 astrbot_version: ">=4.16,<5"

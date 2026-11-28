@@ -3,6 +3,7 @@
 用假插件对象替代 AstrBot 运行时；不访问网络。
 """
 
+import ast
 import asyncio
 import json
 import os
@@ -19,10 +20,11 @@ STUB_ROOT = PROJECT_ROOT / "tests" / "stub"
 if str(STUB_ROOT) not in sys.path:
     sys.path.insert(0, str(STUB_ROOT))
 
-from core.client.media_extractor import MediaExtractor
+from core.bili.auth import PollResult, QrCodeSession
 from core.config import AppConfig
+from core.engine.session import SessionStore
 from core.models import CleanedVideoBundle, RawVideoMeta
-from core.perception.session_store import SessionStore
+from core.vision.ffmpeg import MediaExtractor
 from core.web import api as web_api
 from core.web.api import PluginWebAPI
 
@@ -48,8 +50,6 @@ class FakeQrService:
         self.qr_path = None
 
     def request_qrcode(self, qr_dir):
-        from core.auth.qr_login import QrCodeSession
-
         path = Path(qr_dir) / "qr.png"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"\x89PNG\r\n\x1a\nfake")
@@ -57,8 +57,6 @@ class FakeQrService:
         return QrCodeSession(url="https://passport.example/qr", qrcode_key="key-1", qr_image_path=path)
 
     def poll_status(self, key):
-        from core.auth.qr_login import PollResult
-
         return PollResult(code=0, message="ok", credentials={"sessdata": "sess-1"})
 
 
@@ -120,11 +118,11 @@ async def run_async() -> None:
         plugin._session_store.put(
             "aiocqhttp:GroupMessage:1", bundle(), "digest", frame_paths=["/tmp/a.jpg"]
         )
-        api = PluginWebAPI(plugin, root, data, "astrbot_plugin_bilibili_watch", "1.2.0")
+        api = PluginWebAPI(plugin, root, data, "astrbot_plugin_bilibili_watch", "2.0.0")
 
         print(">>> [测试 1] 状态 / 设置 / 最近观看 / 诊断...")
         status = await api.get_status()
-        assert status["version"] == "1.2.0"
+        assert status["version"] == "2.0.0"
         assert status["cache"]["total_bytes"] >= 130
         assert status["login"]["logged_in"] is False
         assert status["delivery_style"] == "tool"
@@ -283,7 +281,7 @@ async def run_astrbot_config_case() -> None:
                 "mimo_api_key": "sk-old",
             }
         )
-        api = PluginWebAPI(plugin, root, data, "astrbot_plugin_bilibili_watch", "1.2.0")
+        api = PluginWebAPI(plugin, root, data, "astrbot_plugin_bilibili_watch", "2.0.0")
         original_json = web_api.json_body
 
         async def fake_json(default=None):
@@ -335,7 +333,7 @@ async def run_empty_clear_cases() -> None:
             assert plugin.cfg.vision_provider_id == "env/vision"
             assert plugin.cfg.mimo_api_key == "sk-env"
 
-            api = PluginWebAPI(plugin, root, data, "astrbot_plugin_bilibili_watch", "1.2.0")
+            api = PluginWebAPI(plugin, root, data, "astrbot_plugin_bilibili_watch", "2.0.0")
             settings = await api.get_settings()
             assert settings["values"]["vision_provider_id"] == "env/vision"
             assert settings["secrets_present"]["mimo_api_key"] is True
@@ -391,7 +389,7 @@ async def run_empty_clear_cases() -> None:
             assert plugin.cfg.vision_provider_id == "env/vision"
             assert plugin.cfg.mimo_api_key == "sk-env"
 
-            api = PluginWebAPI(plugin, root, data, "astrbot_plugin_bilibili_watch", "1.2.0")
+            api = PluginWebAPI(plugin, root, data, "astrbot_plugin_bilibili_watch", "2.0.0")
             payload = {"values": {"vision_provider_id": "", "mimo_api_key": "__clear__"}}
 
             async def fake_json_b(default=None):
@@ -412,6 +410,86 @@ async def run_empty_clear_cases() -> None:
     print("  -> 初始空默认回退 / 显式清空覆盖 env 与 config.json / 重设恢复均正确")
 
 
+async def run_v2_orchestrator_hot_reload_case() -> None:
+    print(">>> [测试 6] v2.0 _orchestrator / _guard 热重载与任务保护...")
+    original_json = web_api.json_body
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "plugin"
+            data = Path(tmp) / "data"
+            root.mkdir()
+            data.mkdir()
+            (data / "frames" / "BV2").mkdir(parents=True)
+            (data / "frames" / "BV2" / "a.jpg").write_bytes(b"y" * 64)
+
+            plugin = FakePlugin(root, data)
+            fake_subagent = SimpleNamespace(cfg=plugin.cfg)
+            fake_orchestrator = SimpleNamespace(
+                cfg=plugin.cfg,
+                media_extractor=plugin._media_extractor,
+                subagent=fake_subagent,
+                transcripts=plugin._transcripts,
+                _bili_client=object(),
+                _bili_client_sig=("old",),
+            )
+            fake_guard = SimpleNamespace(cfg=plugin.cfg, active_jobs={})
+            plugin._orchestrator = fake_orchestrator
+            plugin._guard = fake_guard
+            plugin._subagent = fake_subagent
+
+            api = PluginWebAPI(plugin, root, data, "astrbot_plugin_bilibili_watch", "2.0.0")
+            status = await api.get_status()
+            assert status["version"] == "2.0.0"
+
+            payload = {
+                "values": {
+                    "cooldown_seconds": 42,
+                    "transcript_ttl_hours": 24,
+                    "ffmpeg_path": "/custom/ffmpeg",
+                }
+            }
+
+            async def fake_json(default=None):
+                return payload
+
+            web_api.json_body = fake_json
+            res = await api.save_settings()
+            assert res.get("saved") is True, res
+            assert fake_orchestrator.cfg is plugin.cfg
+            assert fake_orchestrator.cfg.cooldown_seconds == 42
+            assert isinstance(fake_orchestrator.media_extractor, MediaExtractor)
+            assert fake_orchestrator.media_extractor is plugin._media_extractor
+            assert fake_orchestrator._bili_client is None
+            assert fake_orchestrator._bili_client_sig is None
+            assert fake_subagent.cfg is plugin.cfg
+            assert fake_guard.cfg is plugin.cfg
+            assert plugin._transcripts.ttl_seconds == 24 * 3600
+
+            # _active_jobs 为空时，通过 _guard.active_jobs 仍可拒绝清理 frames
+            fake_guard.active_jobs["job-1"] = object()
+
+            async def frames_json(default=None):
+                return {"target": "frames"}
+
+            web_api.json_body = frames_json
+            blocked = await api.cleanup_cache()
+            assert blocked.get("status") == "error", f"应通过 _guard.active_jobs 保护正在进行的任务: {blocked}"
+    finally:
+        web_api.json_body = original_json
+
+    # 校验测试文件本身及 core/web/api.py 零内置 logging 导入
+    for path in (PROJECT_ROOT / "core/web/api.py", Path(__file__).resolve()):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name != "logging" and not alias.name.startswith("logging.")
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                assert mod != "logging" and not mod.startswith("logging.")
+    print("  -> v2.0 _orchestrator/_guard 热重载、任务保护与零 logging 检查均通过")
+
+
 def main() -> None:
     print("=" * 52)
     print("开始执行设置页 Web API 离线验证...")
@@ -419,6 +497,7 @@ def main() -> None:
     asyncio.run(run_async())
     asyncio.run(run_astrbot_config_case())
     asyncio.run(run_empty_clear_cases())
+    asyncio.run(run_v2_orchestrator_hot_reload_case())
     print("=" * 52)
     print("[PASS] Web API tests passed successfully!")
     print("=" * 52)

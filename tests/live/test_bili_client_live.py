@@ -1,4 +1,4 @@
-"""真实 B 站数据抓取连通性测试。"""
+"""真实 B 站数据抓取连通性测试（v2.0 架构）。"""
 
 import sys
 from pathlib import Path
@@ -7,9 +7,9 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from core.cleaner.pipeline import run_clean_pipeline
-from core.client.bili_client import BiliClient
-from core.gating.router import GatingRouter
+from core.bili import BiliClient
+from core.ingest import run_ingest_pipeline
+from core.profiles import GatingRouter
 
 
 def run():
@@ -35,11 +35,11 @@ def run():
     print(f"   -> 成功获取 {len(comments)} 条热门/置顶评论！")
 
     print("4. 尝试获取字幕...")
-    subs = client.get_subtitles(meta.bvid, meta.cid)
-    print(f"   -> 提取到 {len(subs)} 行官方字幕 (若为0则进入无字幕/ASR分支)")
+    track = client.get_subtitle_track(meta.bvid, meta.cid)
+    print(f"   -> 提取到 {len(track.items)} 行字幕 (source={track.source})")
 
-    print("5. 运行完整清洗流水线 (run_clean_pipeline)...")
-    bundle = run_clean_pipeline(meta, subs, comments, danmaku_list)
+    print("5. 运行完整清洗流水线 (run_ingest_pipeline)...")
+    bundle = run_ingest_pipeline(meta, track.items, comments, danmaku_list, subtitle_track=track)
     print(f"   -> 清洗后简介行数: {len(bundle.clean_desc.splitlines())}")
     print(f"   -> 弹幕高能波峰点: {len(bundle.high_energy_points)} 处")
     for p in bundle.high_energy_points[:3]:
@@ -48,7 +48,7 @@ def run():
     print("6. 运行门控路由判定 (GatingRouter)...")
     router = GatingRouter()
     plan = router.decide(bundle)
-    print(f"   -> 门控规划模式: {plan.mode.value}")
+    print(f"   -> 门控分类/模式: {plan.category.value} / {plan.mode.value}")
     print(f"   -> 判定理由: {plan.reason}")
     print(f"   -> 是否需要截帧: {plan.need_frames}")
     if plan.need_frames:

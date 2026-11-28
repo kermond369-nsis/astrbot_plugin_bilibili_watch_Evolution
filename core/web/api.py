@@ -18,8 +18,8 @@ from typing import Any
 
 from astrbot.api import logger
 
-from core.client.media_extractor import MediaExtractor
 from core.config import AppConfig
+from core.vision.ffmpeg import MediaExtractor
 from core.web import cache as cache_service
 from core.web.http import client_username, json_body, query_get
 from core.web.spec import (
@@ -165,20 +165,33 @@ class PluginWebAPI:
         now = time.time()
         if self._ffmpeg_cache and now - self._ffmpeg_cache[0] < 300:
             return self._ffmpeg_cache[1]
+        extractor = getattr(self.plugin, "_media_extractor", None) or getattr(
+            getattr(self.plugin, "_orchestrator", None), "media_extractor", None
+        )
         try:
-            exe = self.plugin._media_extractor.get_ffmpeg_exe()
+            exe = extractor.get_ffmpeg_exe() if extractor is not None else ""
         except Exception:
             exe = ""
         info = await self._run(_probe_ffmpeg, str(exe or "ffmpeg"))
         self._ffmpeg_cache = (now, info)
         return info
 
+    def _get_bili_client(self):
+        getter = getattr(self.plugin, "_get_bili_client", None)
+        if callable(getter):
+            return getter()
+        orch = getattr(self.plugin, "_orchestrator", None)
+        orch_getter = getattr(orch, "get_bili_client", None) if orch is not None else None
+        if callable(orch_getter):
+            return orch_getter()
+        raise RuntimeError("BiliClient 不可用")
+
     async def _fetch_avatar(self, url: str) -> str:
         """把 B 站头像下载为 data URL，避免前端受防盗链/CSP 影响。"""
         if not url.startswith(("http://", "https://")):
             return ""
         try:
-            client = self.plugin._get_bili_client()
+            client = self._get_bili_client()
             raw = await self._run(client.request_raw, url)
         except Exception as exc:
             logger.debug(f"[预知眼] 头像下载失败: {exc}")
@@ -201,7 +214,7 @@ class PluginWebAPI:
         if not self._login_summary()["logged_in"]:
             return None
         try:
-            client = self.plugin._get_bili_client()
+            client = self._get_bili_client()
             payload = await self._run(client.get_json, NAV_URL)
         except Exception as exc:
             logger.warning(f"[预知眼] 读取登录账号失败: {exc}")
@@ -235,8 +248,18 @@ class PluginWebAPI:
         }
         if not cfg.vision_provider_id:
             getter = getattr(self.plugin, "_global_provider", None)
+            if getter is None:
+                subagent = getattr(self.plugin, "_subagent", None) or getattr(
+                    getattr(self.plugin, "_orchestrator", None), "subagent", None
+                )
+                getter = (
+                    getattr(subagent, "get_global_provider", None)
+                    or getattr(subagent, "_global_provider", None)
+                    if subagent is not None
+                    else None
+                )
             provider = None
-            if getter is not None:
+            if callable(getter):
                 try:
                     provider = await getter()
                 except Exception:
@@ -332,14 +355,56 @@ class PluginWebAPI:
             path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
             saved = data
 
-        # 热重载插件侧配置与依赖对象
-        self.plugin.cfg = AppConfig.load(
+        # 热重载插件侧配置与依赖对象（兼容 v2.0 _orchestrator / _guard / _subagent）
+        new_cfg = AppConfig.load(
             self.plugin_root, saved, respect_empty_keys=self._cleared_keys
         )
-        self.plugin._media_extractor = MediaExtractor(self.plugin.cfg.ffmpeg_path)
+        new_extractor = MediaExtractor(new_cfg.ffmpeg_path)
+        ttl_seconds = max(1, int(new_cfg.transcript_ttl_hours)) * 3600
+
+        self.plugin.cfg = new_cfg
+        self.plugin._media_extractor = new_extractor
+
         transcripts = getattr(self.plugin, "_transcripts", None)
         if transcripts is not None:
-            transcripts.ttl_seconds = max(1, int(self.plugin.cfg.transcript_ttl_hours)) * 3600
+            transcripts.ttl_seconds = ttl_seconds
+
+        guard = getattr(self.plugin, "_guard", None)
+        if guard is not None and hasattr(guard, "cfg"):
+            guard.cfg = new_cfg
+
+        subagent = getattr(self.plugin, "_subagent", None)
+        if subagent is not None and hasattr(subagent, "cfg"):
+            subagent.cfg = new_cfg
+
+        if hasattr(self.plugin, "_bili_client"):
+            self.plugin._bili_client = None
+        if hasattr(self.plugin, "_bili_client_sig"):
+            self.plugin._bili_client_sig = None
+
+        orchestrator = getattr(self.plugin, "_orchestrator", None)
+        if orchestrator is not None:
+            if hasattr(orchestrator, "cfg"):
+                orchestrator.cfg = new_cfg
+            if hasattr(orchestrator, "media_extractor"):
+                orchestrator.media_extractor = new_extractor
+            orch_subagent = getattr(orchestrator, "subagent", None)
+            if orch_subagent is not None and hasattr(orch_subagent, "cfg"):
+                orch_subagent.cfg = new_cfg
+            orch_transcripts = getattr(orchestrator, "transcripts", None)
+            if orch_transcripts is not None and hasattr(orch_transcripts, "ttl_seconds"):
+                orch_transcripts.ttl_seconds = ttl_seconds
+            invalidate = getattr(orchestrator, "invalidate_client", None)
+            if callable(invalidate):
+                invalidate()
+            else:
+                if hasattr(orchestrator, "_bili_client"):
+                    orchestrator._bili_client = None
+                if hasattr(orchestrator, "_bili_client_sig"):
+                    orchestrator._bili_client_sig = None
+                if hasattr(orchestrator, "_bili_client_key"):
+                    orchestrator._bili_client_key = None
+
         self._ffmpeg_cache = None
         return self._config_dict()
 
@@ -478,7 +543,10 @@ class PluginWebAPI:
     async def cleanup_cache(self) -> dict:
         payload = await json_body()
         target = str(payload.get("target") or "all").strip().lower()
-        active = getattr(self.plugin, "_active_jobs", {}) or {}
+        active = getattr(self.plugin, "_active_jobs", None)
+        if not active:
+            guard = getattr(self.plugin, "_guard", None)
+            active = getattr(guard, "active_jobs", None) if guard is not None else None
         if target in ("frames", "cache", "all") and active:
             return {
                 "status": "error",

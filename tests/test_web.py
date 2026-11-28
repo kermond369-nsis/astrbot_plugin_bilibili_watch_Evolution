@@ -3,6 +3,7 @@
 不依赖 AstrBot 运行时：只测纯函数与文件操作。
 """
 
+import ast
 import json
 import os
 import sys
@@ -296,6 +297,28 @@ def test_app_config_load_and_respect_empty():
     print("  -> 默认回退 / respect_empty_keys 显式清空 / 新字段解析均正确")
 
 
+def test_web_no_builtin_logging():
+    print(">>> [测试 7] 检查 core/web/* 与 tests/test_web.py 零内置 logging 导入...")
+    web_files = [
+        PROJECT_ROOT / "core/web/__init__.py",
+        PROJECT_ROOT / "core/web/api.py",
+        PROJECT_ROOT / "core/web/cache.py",
+        PROJECT_ROOT / "core/web/http.py",
+        PROJECT_ROOT / "core/web/spec.py",
+        Path(__file__).resolve(),
+    ]
+    for path in web_files:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name != "logging" and not alias.name.startswith("logging."), f"{path} 导入了 logging"
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                assert mod != "logging" and not mod.startswith("logging."), f"{path} 从 logging 导入"
+    print("  -> core/web/* 零 logging 导入检查通过")
+
+
 def run_all_tests():
     print("=" * 52)
     print("开始执行可视化设置页后端离线验证...")
@@ -306,6 +329,7 @@ def run_all_tests():
     test_cache_summary_and_cleanup()
     test_spec_payload_shape()
     test_app_config_load_and_respect_empty()
+    test_web_no_builtin_logging()
     print("=" * 52)
     print("[PASS] Web settings tests passed successfully!")
     print("=" * 52)

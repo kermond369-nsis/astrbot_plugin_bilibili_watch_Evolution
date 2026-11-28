@@ -12,7 +12,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from core.asr.engine_openai_compatible import OpenAICompatibleASREngine
+from core.ingest.asr import OpenAICompatibleASREngine
 
 SILICONFLOW_KEY = os.environ.get("SILICONFLOW_API_KEY", "")
 

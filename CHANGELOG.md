@@ -4,6 +4,65 @@
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-11-28
+
+本版完成插件自 1.0 以来的首次全面架构重构：**七分区高内聚模块化设计**（`core/{bili,ingest,vision,profiles,engine,bot,web}`），将 `main.py` 精简为约 250 行薄装配层，彻底解决实测中发现的游戏杂谈误判、科技/规范类图文漏看图、游戏顶栏技能名/BOSS 血量与底栏费用遮挡、置顶练度配装图丢失、商单广告污染摘要与长请求超时碰撞等核心痛点。插件 ID、26 项配置键、数据目录与 12 个 Web API 路由保持 100% 向后兼容。
+
+### 架构重构
+
+- **七分区清晰边界与统一数据契约（`core/models.py`）**：
+  - `core/bili/`（协议与采集）：`transport.py`、`auth.py`、`tid_map.py`、`api.py`、`card.py`、`up.py`；
+  - `core/ingest/`（多源清洗、热度、评论、可信度与 ASR）：`text.py`、`heat.py`、`comments.py`、`trust.py`、`asr.py`、`pipeline.py`；
+  - `core/vision/`（视觉采样、雪碧图、游戏双带 HUD 与拼图）：`ffmpeg.py`、`videoshot.py`、`selector.py`、`gameplay_hud.py`、`compositor.py`、`cache.py`；
+  - `core/profiles/`（四类内容画像与提示词引擎）：`base.py`、`classifier.py`、`registry.py`、`prompts.py`；
+  - `core/engine/`（编排引擎、频控、多视频会话、原文缓存与时间预算）：`guard.py`、`session.py`、`transcript.py`、`subagent.py`、`orchestrator.py`；
+  - `core/bot/`（AstrBot 指令、事件钩子与 4 个 LLM 工具）：`commands.py`、`tools.py`、`events.py`、`delivery.py`；
+  - `core/web/`（可视化设置页 12 个 Web API 与配置规格校验）：`api.py`、`spec.py`、`cache.py`、`http.py`；
+  - `main.py` 由约 1,926 行精简至 ~250 行纯入口胶水层，职责清晰、易于单测与扩展。
+
+### 新增
+
+- **四类内容画像精准分流（`ContentCategory`）**：
+  - `SPEECH`（纯口播/播客/访谈）：0 帧纯文本极速总结；
+  - `KNOWLEDGE`（科技/科普/新闻/教程/评测/游戏杂谈）：字幕 + 零解码原生雪碧图（`videoshot` + `pvdata`）轻量看图；
+  - `GAMEPLAY`（实机对局/流程攻略/凹轴）：`SHARP_1080P30` 分级取流 + 顶底双区事件 HUD + 置顶练度配装附图拼板；
+  - `VISUAL_MEME`（番剧/手书/MAD/预告/无字幕或字幕被剥离）：`FAST_720P` 快解 + 弹幕/PBP 高能锚点。
+- **分级 DASH 取流与 B 站分区映射（`core/bili/`）**：
+  - 新增 `StreamPurpose`（`SHARP_1080P30` / `FAST_720P` / `AUDIO_ONLY`），游戏实况精准选 1080P ≤30fps 低码率 AVC（避开高码率 60fps/4K），普通视觉走 720P/480P 快解，同时正确处理竖屏分辨率（如 `1080×1920` / `720×1280`）；
+  - 新增 `core/bili/tid_map.py`，将 B 站 `tid` / `tid_v2` 完整映射为中文分区名，解决部分接口 `tname` 为空导致分类信号缺失的问题。
+- **雪碧图 `pvdata` 二进制解析与黑尾回扫（`core/vision/videoshot.py`）**：
+  - 实现 `parse_pvdata_timestamps()`（大端 `>H` 无符号 16 位解包与重复前导 `[0, 0]` 归一化），在 `index` 缺失时自动拉取 `pvdata_url` 获取精确帧时间；无时间索引时自动回扫过滤尾部空白格。
+- **评论置顶配装图拼板与关联视频号（`core/ingest/comments.py` + `core/vision/compositor.py`）**：
+  - 评论抓取提取 `pictures` 附带图片，`select_comment_images()` 优先保留 UP 主置顶大图（如 5 张 `2372×1080` 角色练度配装截图），过滤表情包/小贴纸并按 URL 去重；`compose_comment_image_board()` 将配装/参数图拼成 2×2 / 2×3 高清图板置于证据序列最前；
+  - 新增 `extract_linked_bvids()`，从简介与置顶/热评提取跨视频参考 BV 号并注入提示词。
+- **游戏实况顶底双区事件 HUD（`core/vision/gameplay_hud.py` + `ffmpeg.py` + `compositor.py`）**：
+  - 单次 ffmpeg 3 路输出同时裁切 480P 缩略图、24% 底栏（完整保留技能卡与费用数字圆圈，替代旧 18.5%）与 17% 顶栏（捕获顶栏技能名横幅、BOSS 血量与游戏内倒计时），缓存版本升级为 `HUD_CROP_VERSION=4` 并支持 3→2→1 路优雅降级；
+  - 新增 `select_gameplay_event_frames()`（过滤加载/黑屏帧 + 时间分桶覆盖 + 顶底 UI 变化事件峰值）与 `compose_gameplay_dual_hud_sheet()`（3×6 双带拼接，每格展示顶栏+底栏）。
+- **新增 `bilibili_up` LLM 工具（共 4 工具）**：
+  - 与 `bilibili_watch`、`bilibili_transcript`、`bilibili_frame` 协同，主模型可在对话中直接查询 UP 主资料、粉丝数与近期投稿；交付提示词同步显式引导调用全部工具。
+- **动态时间预算与原文兜底降级（`TimeBudget` + `SubagentRunner`）**：
+  - 引入单调时钟 `TimeBudget`（总预算 240s、预留主模型 15s），动态计算子代理调用超时避免撞上 AstrBot 300s 工具硬超时；
+  - 图片降级优先保留 `comment_board` 与均匀分布的 `dual_hud`/`hud`；当全部视觉/子代理调用超时或失败时，自动输出结构化原文兜底摘要而非空报错；Single-Flight 全面加固 `CancelledError` / `BaseException` 清理安全。
+
+### 改进与修复
+
+- **分类误判全面修复（`core/profiles/classifier.py`）**：
+  - 匹配「配队」前先剥离 `配队码：H4sI...` Base64 分享串，新增强负向非实机词（杂谈/吐槽/预告/评测/盘点/二创/trailer 等）与高字速无战斗词惩罚（`wpm >= 220` 且覆盖率 `>= 0.7`），彻底修复游戏杂谈（如 `BV1QU1JzgE1Z`）与预告片被误判为 `GAMEPLAY` 的问题；
+  - 扩充 `KNOWLEDGE` 视觉线索词表与科技/数码/科普/财经分区白名单，修复科技规范与数码科普视频漏走轻量看图的问题。
+- **多源清洗精度升级（`core/ingest/`）**：
+  - 修复时间戳目录提取的 `】` 括号残留 bug（`【00:51】 2. 小克化身` 干净输出 `2. 小克化身`，同时保留标题内成对括号如 `（低配）`），并与官方 `view_points` 章节实施 3 秒邻近去重；
+  - 新增口播商单/恰饭检测（`is_sponsor_text()` + `sponsor_ranges`），在提示词中跳过或折叠广告段落，且统计有效语速（`words_per_minute`）与覆盖率时排除广告区间；
+  - `mine_axis_comments()` 默认 `skip_pinned=True` 杜绝 UP 主置顶轴被重复误标为「B 档观众补充」；非游戏视频启用 `strict=True` 门槛拦截 0 赞低信号随机评论；
+  - `assess_subtitle_trust()` 同时检查 `meta.tname` 与 `meta.tags` 执行音乐/舞蹈/翻唱/MV 豁免（不误匹配 `MVVM`）；提示词对 AI 字幕自动注入同音/音译错字纠偏引导；
+  - `clean_asr_transcript()` 严格按领域隔离蔚蓝档案术语表，未传 `domain_hints` 时亦不再误改非 BA 视频的「大招充能」。
+- **Web API v2.0 适配（`core/web/api.py`）**：
+  - 切换 `MediaExtractor` 导入至 `core.vision.ffmpeg`；`_persist()` 热重载同步刷新 `_orchestrator`、`_guard`、`_subagent`、`_transcripts` 并失效旧 `BiliClient` 缓存；`cleanup_cache()` 兼容 `_guard.active_jobs` 任务保护；全部 12 个路由与 JSON 契约保持 100% 兼容。
+
+### 测试与文档
+
+- 建立模块化 v2.0 全离线测试矩阵：`tests/test_bili.py`、`tests/test_ingest.py`、`tests/test_vision.py`、`tests/test_profiles.py`、`tests/test_engine.py`、`tests/test_bot_main.py`、`tests/test_web.py`、`tests/test_web_api.py`、`tests/test_repo_hygiene.py`，全量模块 AST 校验零内置 `logging` 导入；
+- 同步更新 `metadata.yaml`（`2.0.0`）与 `README.md` 七分区架构图、四类画像与四工具文档。
+
 ## [1.2.0] - 2026-11-28
 
 本版引入**图文混合模式（HYBRID）**、**意图驱动观看**、**多视频会话对比**与**可配置交付风格**，并全面升级 B 站原生信号采集、并发缓存隔离与 WebUI 配置稳定性。插件 ID、既有配置键、数据目录与 Web API 路由均保持向后兼容，4 项新增配置会自动补默认值。
@@ -251,7 +310,8 @@
 
 - 首次公开版本：双模门控、文本/弹幕/字幕/评论清洗、dHash 关键帧去重、MiMo / SiliconFlow ASR、30 分钟会话记忆、扫码登录解锁 1080P、每日配额与会话冷却、`bilibili_watch` LLM 工具。
 
-[Unreleased]: https://github.com/kermond369-nsis/astrbot_plugin_bilibili_watch_Evolution/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/kermond369-nsis/astrbot_plugin_bilibili_watch_Evolution/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/kermond369-nsis/astrbot_plugin_bilibili_watch_Evolution/compare/v1.2.0...v2.0.0
 [1.2.0]: https://github.com/kermond369-nsis/astrbot_plugin_bilibili_watch_Evolution/compare/v1.1.6...v1.2.0
 [1.1.6]: https://github.com/kermond369-nsis/astrbot_plugin_bilibili_watch_Evolution/releases/tag/v1.1.6
 [1.1.5]: https://github.com/kermond369-nsis/astrbot_plugin_bilibili_watch_Evolution/releases/tag/v1.1.5
