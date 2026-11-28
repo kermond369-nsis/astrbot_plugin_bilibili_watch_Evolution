@@ -51,7 +51,7 @@ from core.vision.ffmpeg import MediaExtractor
 from core.web.api import PluginWebAPI
 
 PLUGIN_NAME = "astrbot_plugin_bilibili_watch"
-PLUGIN_VERSION = "2.0.0"  # 与 metadata.yaml 保持一致
+PLUGIN_VERSION = "2.0.1"  # 与 metadata.yaml 保持一致
 LOG = "[预知眼]"
 
 PLUGIN_DATA_DIR = Path(get_astrbot_plugin_data_path()) / PLUGIN_NAME

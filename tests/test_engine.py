@@ -339,11 +339,16 @@ def test_session_store_5_video_compare_and_tools():
 
     assert not store.is_followup_message(umo, "今天气温多少度？")
     assert store.is_followup_message(umo, "这两个视频对比哪个好？")
+    assert store.is_followup_message(umo, "你对这些模型的表现怎看，结合价格来讲呢？")
+    assert store.is_followup_message(umo, "你仔细截图认一下")
+    assert store.is_followup_message(umo, "那我再问一句", has_reply=True)
+    assert not store.is_followup_message(umo, "那我再问一句", has_reply=False)
     assert store.is_comparison_message("上一个和这个有什么区别")
     assert not store.is_comparison_message("刚才那个视频讲了什么")
 
     cmp_prompt = store.build_followup_prompt(umo, "两个视频对比一下")
     assert cmp_prompt and "摘要文本5" in cmp_prompt and "摘要文本6" in cmp_prompt
+    assert "Image unavailable" in cmp_prompt and "严禁凭空编造" in cmp_prompt
     for tool in ("bilibili_frame", "bilibili_transcript", "bilibili_up"):
         assert tool in cmp_prompt, f"对比追问缺少 {tool}"
 
@@ -476,7 +481,47 @@ async def test_subagent_runner_timebudget_degradation_and_fallback():
     assert "BV1gmD8B8EFS" in res2
     assert "开局水花启动" in res2
     assert "甲方加速器" not in res2  # 商单广告不应进入兜底摘录
-    print(f"  -> 阶梯减图保 comment_board+dual_hud、TimeBudget({elapsed:.2f}s)截断与原文兜底全部通过")
+
+    # 4c: 默认模型明确不含 image 模态时，有图任务自动择优切换支持 image 的视觉 Provider（并跳过 hy4+responses）
+    class _ModalContext(FakeContext):
+        def __init__(self):
+            super().__init__(global_id="deepseek-responses/MiniMax-M3")
+
+        async def get_using_provider_async(self, umo=None):
+            return types.SimpleNamespace(
+                provider_config={
+                    "id": "deepseek-responses/MiniMax-M3",
+                    "type": "openai_responses",
+                    "modalities": ["text", "tool_use"],
+                }
+            )
+
+        def get_all_providers(self):
+            return [
+                types.SimpleNamespace(
+                    provider_config={
+                        "id": "deepseek-responses/tencent/hy4-flash",
+                        "type": "openai_responses",
+                        "enable": True,
+                        "modalities": ["text", "image", "tool_use"],
+                    }
+                ),
+                types.SimpleNamespace(
+                    provider_config={
+                        "id": "deepseek-responses/google/gemini-3.8-flash",
+                        "type": "openai_responses",
+                        "enable": True,
+                        "modalities": ["text", "image", "tool_use"],
+                    }
+                ),
+            ]
+
+    ctx3 = _ModalContext()
+    runner3 = SubagentRunner(ctx3, AppConfig())
+    res3 = await runner3.analyze(bundle, plan, evidence, imgs[:2], budget=TimeBudget(total_seconds=60))
+    assert "llm_generate OK" in res3
+    assert ctx3.calls[0]["provider_id"] == "deepseek-responses/google/gemini-3.8-flash", ctx3.calls[0]
+    print(f"  -> 阶梯减图保 comment_board+dual_hud、视觉模态自动择优与 TimeBudget({elapsed:.2f}s)截断全部通过")
 
 
 async def test_orchestrator_gameplay_dual_hud_and_comment_board():
@@ -652,10 +697,68 @@ async def test_orchestrator_knowledge_videoshot_and_force_no_subtitle():
             assert res_nosub.plan.prefer_videoshot is False
             assert fake_client.stream_purposes == [StreamPurpose.FAST_720P]
             assert len(ffmpeg_calls) == 1 and ffmpeg_calls[0]["kwargs"].get("dual_hud") is False
+
+            # 6c: 长知识片（duration=801 > 600s）自动扩展至 12 帧并并发 Range-Seek 720P 清晰帧 + sharp_meta 缓存命中
+            from core.vision.cache import find_cached_frame
+
+            long_meta = RawVideoMeta(
+                bvid="BV1LongKnow01", aid=2099, cid=3099,
+                title="拆解 RTX PRO 6000 Blackwell 完整硬件参数与供电架构",
+                desc="13 分钟硬件拆解评测",
+                up_name="硬件拆解", up_uid=209, duration=801, pubdate=0,
+                tid=95, tname="数码", tags=["拆解", "显卡", "评测"],
+            )
+            long_track = SubtitleTrack(
+                items=[
+                    RawSubtitleItem(i * 10.0, i * 10.0 + 9.0, f"第{i}句讲解显卡拆解配置与供电架构详细实测参数")
+                    for i in range(75)
+                ],
+                source="ai",
+                lang="ai-zh",
+            )
+            long_vs = VideoShot(
+                images=[sprite_url],
+                index=[0, 10, 80, 150, 220, 300, 380, 450, 520, 600, 680, 760],
+                img_x_len=3,
+                img_y_len=4,
+                img_x_size=160,
+                img_y_size=90,
+            )
+            long_client = FakeBiliClient(
+                long_meta,
+                track=long_track,
+                videoshot=long_vs,
+                raw_map={sprite_url: _make_sprite_bytes(3, 4, 160, 90)},
+            )
+            orch._bili_client = long_client
+            seek_calls: list[float] = []
+
+            def _fake_extract_frames(url, timestamps, out_dir, height=480, *a, **kw):
+                out_dir = Path(out_dir)
+                out_dir.mkdir(parents=True, exist_ok=True)
+                out = []
+                for ts in timestamps:
+                    seek_calls.append(float(ts))
+                    p = out_dir / f"frame_01_{int(ts)}s.jpg"
+                    p.write_bytes(_make_jpeg_bytes(1280, 720, (30, 60, 90), (255, 220, 80)))
+                    out.append((p, float(ts)))
+                return out
+
+            media.extract_frames = _fake_extract_frames
+            res_long = await orch.process_video(ActiveJob(time.monotonic(), "init"), "BV1LongKnow01", umo="group:sci")
+            assert res_long.plan.category == ContentCategory.KNOWLEDGE
+            assert res_long.plan.target_frame_count == 12
+            assert long_client.stream_purposes == [StreamPurpose.FAST_720P]
+            assert len(seek_calls) >= 10, f"长知识片应并发抽取 ~12 帧 720P，实际 {len(seek_calls)}"
+            assert len(res_long.images) == 2 and all("sharp_sheet_" in p for p in res_long.images), res_long.images
+            assert res_long.evidence is not None and "720P" in res_long.evidence.sample_note
+            # 验证 sharp_meta.json 能被 find_cached_frame 优先命中
+            hit = find_cached_frame(data_dir / "frames" / "BV1LongKnow01_3099", 10.0, tolerance=2.0)
+            assert hit is not None and "sharp" in str(hit[0]), hit
         finally:
             orch_mod.sample_stream = orig_sample_stream
             executor.shutdown(wait=True)
-    print("  -> KNOWLEDGE videoshot 零解码与 force_no_subtitle 转 VISUAL_MEME 全部通过")
+    print("  -> KNOWLEDGE videoshot 零解码、长片 720P 清晰帧增强与 force_no_subtitle 转 VISUAL_MEME 全部通过")
 
 
 async def test_orchestrator_asr_cache_hit_and_chunked_asr():

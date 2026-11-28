@@ -150,6 +150,26 @@ def _pick_keyframe_image(images: list[str]) -> str | None:
     return images[0]
 
 
+def _event_has_reply(event: Any) -> bool:
+    """检测消息是否包含引用/回复组件（用于自动识别对机器人视频总结的引用追问）。"""
+    msg_obj = getattr(event, "message_obj", None)
+    chain = getattr(msg_obj, "message", None)
+    if isinstance(chain, (list, tuple)):
+        for seg in chain:
+            cls_name = type(seg).__name__.lower()
+            seg_type = str(getattr(seg, "type", "") or "").lower()
+            if cls_name == "reply" or seg_type == "reply":
+                return True
+    raw = getattr(event, "raw_message", None)
+    if isinstance(raw, dict):
+        raw_segs = raw.get("message")
+        if isinstance(raw_segs, list):
+            for seg in raw_segs:
+                if isinstance(seg, dict) and str(seg.get("type", "")).lower() == "reply":
+                    return True
+    return False
+
+
 async def handle_llm_request(plugin: Any, event: Any, req: Any) -> None:
     """主模型请求前钩子：执行待处理视频分析，或注入多视频追问/对比上下文。"""
     umo = event.unified_msg_origin
@@ -157,12 +177,13 @@ async def handle_llm_request(plugin: Any, event: Any, req: Any) -> None:
 
     if not pending:
         user_msg = getattr(event, "message_str", "") or ""
-        if plugin._session_store.is_followup_message(umo, user_msg):
+        has_reply = _event_has_reply(event)
+        if plugin._session_store.is_followup_message(umo, user_msg, has_reply=has_reply):
             followup_prompt = plugin._session_store.build_followup_prompt(umo, user_msg)
             if followup_prompt:
                 if not inject_temp_context(req, followup_prompt):
                     req.prompt = followup_prompt + ("\n\n" + (req.prompt or ""))
-                logger.info(f"{LOG} 成功注入会话追问/对比记忆")
+                logger.info(f"{LOG} 成功注入会话追问/对比记忆 (reply={has_reply})")
         return
 
     ref = str(pending.get("ref") or "")

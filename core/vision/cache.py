@@ -44,14 +44,13 @@ def _find_in_thumbs(
     return None
 
 
-def _find_in_videoshot(
-    root: Path,
+def _find_in_indexed_meta(
+    base_dir: Path,
+    meta_candidates: list[Path],
     target: float,
     tol: float,
 ) -> tuple[Path, float, float] | None:
-    """在 videoshot 元数据缓存中查找最接近 target 的瓦片帧，返回 (path, ts, diff)。"""
-    vs_dir = root / "videoshot"
-    meta_candidates = [vs_dir / "videoshot_meta.json", root / "videoshot_meta.json"]
+    """在带 frames=[{file, time}] 的元数据缓存目录中查找最接近 target 的帧。"""
     meta_path = next((p for p in meta_candidates if p.exists()), None)
     if meta_path is None:
         return None
@@ -83,7 +82,7 @@ def _find_in_videoshot(
         raw_path = item.get("path")
         cand_path: Path | None = None
         if file_name:
-            cand_path = vs_dir / str(file_name)
+            cand_path = base_dir / str(file_name)
             if not cand_path.exists():
                 cand_path = meta_path.parent / str(file_name)
         elif raw_path:
@@ -102,12 +101,42 @@ def _find_in_videoshot(
     return None
 
 
+def _find_in_videoshot(
+    root: Path,
+    target: float,
+    tol: float,
+) -> tuple[Path, float, float] | None:
+    """在 videoshot 元数据缓存中查找最接近 target 的瓦片帧，返回 (path, ts, diff)。"""
+    vs_dir = root / "videoshot"
+    return _find_in_indexed_meta(
+        vs_dir,
+        [vs_dir / "videoshot_meta.json", root / "videoshot_meta.json"],
+        target,
+        tol,
+    )
+
+
+def _find_in_sharp(
+    root: Path,
+    target: float,
+    tol: float,
+) -> tuple[Path, float, float] | None:
+    """在长片 720P 清晰关键帧缓存中查找最接近 target 的帧，返回 (path, ts, diff)。"""
+    sharp_dir = root / "sharp"
+    return _find_in_indexed_meta(
+        sharp_dir,
+        [sharp_dir / "sharp_meta.json"],
+        target,
+        tol,
+    )
+
+
 def find_cached_frame(
     workdir: Path,
     target_seconds: float,
     tolerance: float = 2.0,
 ) -> tuple[Path, float] | None:
-    """在本地采样缓存目录中查找最接近 target_seconds 的帧（同时支持 thumbs 与 videoshot）。"""
+    """在本地采样缓存目录中查找最接近 target_seconds 的帧（支持 sharp 720P / thumbs / videoshot）。"""
     root = Path(workdir)
     if not root.exists():
         return None
@@ -115,21 +144,23 @@ def find_cached_frame(
     target = float(target_seconds)
     tol = max(0.0, float(tolerance))
 
+    candidates: list[tuple[int, Path, float, float]] = []
+    sharp_hit = _find_in_sharp(root, target, tol)
+    if sharp_hit is not None:
+        candidates.append((0, sharp_hit[0], sharp_hit[1], sharp_hit[2]))
     thumb_hit = _find_in_thumbs(root, target, tol)
+    if thumb_hit is not None:
+        candidates.append((1, thumb_hit[0], thumb_hit[1], thumb_hit[2]))
     vs_hit = _find_in_videoshot(root, target, tol)
+    if vs_hit is not None:
+        candidates.append((2, vs_hit[0], vs_hit[1], vs_hit[2]))
 
-    if thumb_hit is None and vs_hit is None:
+    if not candidates:
         return None
-    if thumb_hit is not None and vs_hit is None:
-        return (thumb_hit[0], thumb_hit[1])
-    if vs_hit is not None and thumb_hit is None:
-        return (vs_hit[0], vs_hit[1])
 
-    # 两者都命中时选误差更小者；误差相等优先清晰度更高的 thumbs
-    assert thumb_hit is not None and vs_hit is not None
-    if thumb_hit[2] <= vs_hit[2]:
-        return (thumb_hit[0], thumb_hit[1])
-    return (vs_hit[0], vs_hit[1])
+    # 优先时间误差最小；误差相同时按清晰度优先级 sharp(720P) > thumbs(480P) > videoshot(270P)
+    candidates.sort(key=lambda item: (item[3], item[0]))
+    return (candidates[0][1], candidates[0][2])
 
 
 def cleanup_old_frames(root: Path, keep_key: str, max_dirs: int = 8) -> None:

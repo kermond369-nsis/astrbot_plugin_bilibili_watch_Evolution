@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Any, Sequence
 
 from astrbot.api import logger
@@ -174,6 +175,67 @@ class SubagentRunner:
         return ""
 
     @staticmethod
+    def _provider_supports_image(provider: Any) -> bool | None:
+        """检查 Provider 是否显式声明支持 image 模态（未声明返回 None）。"""
+        if provider is None:
+            return None
+        cfg_dict = getattr(provider, "provider_config", None)
+        if not isinstance(cfg_dict, dict):
+            return None
+        modalities = cfg_dict.get("modalities")
+        if not isinstance(modalities, (list, tuple, set)) or not modalities:
+            return None
+        return "image" in {str(m).strip().lower() for m in modalities}
+
+    def _pick_image_capable_provider(self, exclude_id: str = "") -> Any | None:
+        """当默认对话模型明确不含 image 模态时，从已启用的 Chat Provider 中择优挑选视觉模型。"""
+        getter = getattr(self.context, "get_all_providers", None)
+        if not callable(getter):
+            return None
+        try:
+            providers = getter() or []
+        except Exception as exc:
+            logger.debug(f"{LOG} 扫描视觉候选 Provider 失败: {exc}")
+            return None
+
+        scored: list[tuple[int, Any]] = []
+        for prov in providers:
+            pid = self._provider_id(prov)
+            if not pid or pid == exclude_id:
+                continue
+            cfg_dict = getattr(prov, "provider_config", None)
+            if isinstance(cfg_dict, dict) and cfg_dict.get("enable") is False:
+                continue
+            if self._provider_supports_image(prov) is not True:
+                continue
+
+            low = pid.lower()
+            ptype = str((cfg_dict or {}).get("type", "") or "").lower()
+            # 跳过已知不支持 /responses 端点的 hy4 误配组合
+            if "hy4" in low and ptype == "openai_responses":
+                continue
+
+            score = 10
+            if "gemini" in low and "flash" in low:
+                score += 50
+            elif "deepseek-v4.1-flash" in low or "deepseek-v4-flash-vision" in low:
+                score += 42
+            elif "vision" in low or "-vl" in low or "omni" in low:
+                score += 30
+            elif "mimo" in low and "flash" in low:
+                score += 25
+            elif "flash" in low:
+                score += 15
+            if "hy4" in low:
+                score -= 20
+            scored.append((score, prov))
+
+        if not scored:
+            return None
+        scored.sort(key=lambda item: item[0], reverse=True)
+        return scored[0][1]
+
+    @staticmethod
     def _compute_attempt_timeout(budget: TimeBudget) -> float:
         """基于 TimeBudget 计算本次调用超时秒数（支持测试用短预算）。"""
         planned = float(budget.subagent_timeout())
@@ -221,7 +283,22 @@ class SubagentRunner:
                     reason="当前没有可用的对话模型 Provider",
                 )
             provider_id = self._provider_id(provider)
-            logger.info(f"{LOG} 视觉子代理：跟随 AstrBot 默认模型 {provider_id or 'default'}")
+            if img_list and self._provider_supports_image(provider) is False:
+                alt_provider = self._pick_image_capable_provider(exclude_id=provider_id)
+                if alt_provider is not None:
+                    alt_id = self._provider_id(alt_provider)
+                    logger.info(
+                        f"{LOG} 视觉子代理：默认模型 {provider_id or 'default'} 未声明 image 模态，"
+                        f"自动切换视觉模型 {alt_id}"
+                    )
+                    provider = alt_provider
+                    provider_id = alt_id
+                else:
+                    logger.warning(
+                        f"{LOG} 视觉子代理：默认模型 {provider_id or 'default'} 未声明 image 模态且未发现其他视觉模型，继续尝试调用"
+                    )
+            else:
+                logger.info(f"{LOG} 视觉子代理：跟随 AstrBot 默认模型 {provider_id or 'default'}")
 
         # 构造阶梯尝试列表：全部图 -> fallback_image_indices 精简图 -> 纯文本
         all_indices = list(range(1, len(img_list) + 1))
@@ -281,6 +358,7 @@ class SubagentRunner:
             timeout_s = self._compute_attempt_timeout(active_budget)
 
             if provider_id and callable(getattr(self.context, "llm_generate", None)):
+                call_t0 = time.monotonic()
                 try:
                     resp = await asyncio.wait_for(
                         self.context.llm_generate(chat_provider_id=provider_id, **call_kwargs),
@@ -288,6 +366,11 @@ class SubagentRunner:
                     )
                     text = str(getattr(resp, "completion_text", "") or "").strip()
                     if text:
+                        logger.info(
+                            f"{LOG} 视觉子代理完成 (provider={provider_id}, images={len(image_set)}, "
+                            f"attempt={attempt_no + 1}/{len(attempts)}, chars={len(text)}, "
+                            f"elapsed={time.monotonic() - call_t0:.1f}s)"
+                        )
                         return text
                     last_error = "llm_generate 返回空内容"
                 except asyncio.TimeoutError:
@@ -309,6 +392,7 @@ class SubagentRunner:
                 provider = await self._global_provider() or await self._session_provider(umo)
             if provider is not None and callable(getattr(provider, "text_chat", None)):
                 timeout_s = self._compute_attempt_timeout(active_budget)
+                call_t0 = time.monotonic()
                 try:
                     resp = await asyncio.wait_for(
                         provider.text_chat(**call_kwargs),
@@ -316,6 +400,12 @@ class SubagentRunner:
                     )
                     text = str(getattr(resp, "completion_text", "") or "").strip()
                     if text:
+                        fb_id = self._provider_id(provider) or provider_id or "default"
+                        logger.info(
+                            f"{LOG} 视觉子代理兜底完成 (provider={fb_id}, images={len(image_set)}, "
+                            f"attempt={attempt_no + 1}/{len(attempts)}, chars={len(text)}, "
+                            f"elapsed={time.monotonic() - call_t0:.1f}s)"
+                        )
                         return text
                     last_error = "text_chat 返回空内容"
                 except asyncio.TimeoutError:

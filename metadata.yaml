@@ -9,7 +9,7 @@ desc: >-
   番剧/手书/预告/无字幕（visual_meme）720P30 快解+弹幕/PBP 高能锚点；
   内置字幕可信度与 AI 字幕纠偏、口播商单跳过、动态时间预算与原文兜底降级、多视频会话对比，
   并提供 bilibili_watch / bilibili_transcript / bilibili_frame / bilibili_up 四个 LLM 工具与可视化设置页。
-version: 2.0.0
+version: 2.0.1
 author: kermond369-nsis
 repo: https://github.com/kermond369-nsis/astrbot_plugin_bilibili_watch_Evolution
 astrbot_version: ">=4.16,<5"

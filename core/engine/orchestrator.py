@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import json
 import re
 import threading
 import time
@@ -814,6 +815,111 @@ class VideoOrchestrator:
         note = f"{note_prefix}，共 {len(chosen)} 帧"
         return sheets, images, [s.time for s in chosen], note
 
+    async def _upgrade_keyframes_720p(
+        self,
+        client: BiliClient,
+        meta: RawVideoMeta,
+        workdir: Path,
+        timestamps: list[float],
+        start_index: int,
+    ) -> tuple[list[SheetInfo], list[str], list[float], str]:
+        """对长知识/评测视频的关键时间戳并发 Range-Seek 720P 清晰帧，替代低清 480×270 雪碧图。"""
+        clean_ts = sorted(
+            {round(float(t), 1) for t in timestamps if 0.0 < float(t) < max(1.0, float(meta.duration))}
+        )[:12]
+        if len(clean_ts) < 3:
+            return [], [], [], ""
+
+        stream_info = await self._run_in_pool(
+            client.get_stream_info,
+            meta.bvid,
+            meta.cid,
+            purpose=StreamPurpose.FAST_720P,
+        )
+        if stream_info is None or not getattr(stream_info, "ok", False):
+            return [], [], [], ""
+
+        headers = client.media_headers()
+        referer = headers.get("Referer", "https://www.bilibili.com/")
+        ua = headers.get("User-Agent", "")
+        cookie = headers.get("Cookie", "")
+        sharp_dir = workdir / "sharp"
+        sharp_dir.mkdir(parents=True, exist_ok=True)
+
+        sem = asyncio.Semaphore(4)
+
+        async def _seek_one(idx: int, ts: float) -> tuple[int, Path | None, float]:
+            sub_dir = sharp_dir / f"t_{idx:02d}"
+            async with sem:
+                pairs = await self._run_in_pool(
+                    self.media_extractor.extract_frames,
+                    stream_info.video_url,
+                    [ts],
+                    sub_dir,
+                    720,
+                    referer,
+                    ua,
+                    cookie,
+                )
+            if pairs:
+                return idx, pairs[0][0], pairs[0][1]
+            return idx, None, ts
+
+        results = await asyncio.gather(*(_seek_one(i, ts) for i, ts in enumerate(clean_ts, start=1)))
+        samples: list[Sample] = []
+        for idx, path, ts in sorted(results, key=lambda x: x[0]):
+            if path is not None and path.exists():
+                samples.append(Sample(index=len(samples) + 1, time=ts, thumb=path))
+
+        if len(samples) < max(3, len(clean_ts) // 2):
+            return [], [], [], ""
+
+        sheets: list[SheetInfo] = []
+        images: list[str] = []
+        for sheet_no, start in enumerate(range(0, len(samples), 6), start=1):
+            group = samples[start : start + 6]
+            path = await self._run_in_pool(
+                compose_contact_sheet,
+                group,
+                workdir / f"sharp_sheet_{sheet_no:02d}.jpg",
+            )
+            if not path:
+                continue
+            images.append(str(path))
+            sheets.append(
+                SheetInfo(
+                    index=start_index + len(images),
+                    kind="scene",
+                    start=group[0].time,
+                    end=group[-1].time,
+                    cells=len(group),
+                    sheet_no=sheet_no,
+                )
+            )
+        if not images:
+            return [], [], [], ""
+        try:
+            meta_payload = {
+                "source": "sharp_720p",
+                "duration": float(meta.duration or 0),
+                "frames": [
+                    {
+                        "file": str(s.thumb.relative_to(sharp_dir)).replace("\\", "/"),
+                        "time": s.time,
+                    }
+                    for s in samples
+                    if s.thumb is not None
+                ],
+            }
+            (sharp_dir / "sharp_meta.json").write_text(
+                json.dumps(meta_payload, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+        note = f"长片关键点 720P 清晰帧增强（Range-Seek），共 {len(samples)} 帧"
+        return sheets, images, [s.time for s in samples], note
+
     async def _append_fallback_frames(
         self,
         client: BiliClient,
@@ -911,7 +1017,7 @@ class VideoOrchestrator:
         if plan.need_frames:
             visual_done = False
 
-            # b1: 优先 videoshot（KNOWLEDGE 零解码快路径）
+            # b1: 优先 videoshot（KNOWLEDGE 零解码快路径；长知识片 >600s 并发 720P 关键帧增强防小字识错）
             if plan.prefer_videoshot:
                 job.stage = "拉取雪碧图轻采样"
                 vs_sheets, vs_imgs, vs_times, vs_note = await self._append_videoshot_sheets(
@@ -922,15 +1028,38 @@ class VideoOrchestrator:
                     plan.anchor_timestamps or None,
                     start_index=len(images),
                 )
-                if vs_sheets and vs_imgs:
-                    sheets.extend(vs_sheets)
-                    images.extend(vs_imgs)
-                    frame_times = vs_times
-                    if vs_note:
-                        notes.append(vs_note)
-                    visual_done = True
-                else:
-                    logger.info(f"{LOG} videoshot 不可用，回退视频流采样")
+                sharp_upgraded = False
+                if int(meta.duration or 0) > 600 and (vs_times or plan.target_frame_timestamps):
+                    job.stage = "长片关键点 720P 清晰帧增强"
+                    try:
+                        sh_sheets, sh_imgs, sh_times, sh_note = await self._upgrade_keyframes_720p(
+                            client,
+                            meta,
+                            workdir,
+                            vs_times or list(plan.target_frame_timestamps),
+                            start_index=len(images),
+                        )
+                        if sh_sheets and sh_imgs:
+                            sheets.extend(sh_sheets)
+                            images.extend(sh_imgs)
+                            frame_times = sh_times
+                            if sh_note:
+                                notes.append(sh_note)
+                            visual_done = True
+                            sharp_upgraded = True
+                    except Exception as exc:
+                        logger.warning(f"{LOG} 长片 720P 清晰帧增强失败，回退雪碧图: {exc}")
+
+                if not sharp_upgraded:
+                    if vs_sheets and vs_imgs:
+                        sheets.extend(vs_sheets)
+                        images.extend(vs_imgs)
+                        frame_times = vs_times
+                        if vs_note:
+                            notes.append(vs_note)
+                        visual_done = True
+                    else:
+                        logger.info(f"{LOG} videoshot 不可用，回退视频流采样")
 
             # b2: 视频流采样（GAMEPLAY SHARP_1080P30 / VISUAL_MEME FAST_720P / videoshot 回退）
             if not visual_done:

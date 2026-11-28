@@ -447,18 +447,22 @@ def classify_and_plan(
     )
     if subtitle_rich:
         if hybrid_enabled and has_knowledge_visual_cue(bundle, question, question_ts):
-            frame_timestamps = plan_frame_timestamps(duration, 6, anchors, question_ts)
+            knowledge_frames = 12 if duration > 600 else 6
+            frame_timestamps = plan_frame_timestamps(
+                duration, knowledge_frames, anchors, question_ts
+            )
             has_img = bool(bundle.comment_images)
             return GatingPlan(
                 mode=ProcessingMode.HYBRID,
                 reason=(
                     f"字幕丰富（{bundle.total_subtitle_words} 字，{wpm:.1f} 字/分）"
-                    "且命中知识/视觉线索，启用 KNOWLEDGE 图文混合轻量看图（优先 videoshot）"
+                    f"且命中知识/视觉线索，启用 KNOWLEDGE 图文混合看图（{knowledge_frames} 帧，优先 videoshot"
+                    + (" + 长片 720P 关键帧增强）" if knowledge_frames > 6 or question_ts else "）")
                 ),
                 category=ContentCategory.KNOWLEDGE,
                 stream_purpose=StreamPurpose.FAST_720P,
                 need_frames=True,
-                target_frame_count=6,
+                target_frame_count=knowledge_frames,
                 target_frame_timestamps=frame_timestamps,
                 system_prompt_type="knowledge",
                 gameplay=False,

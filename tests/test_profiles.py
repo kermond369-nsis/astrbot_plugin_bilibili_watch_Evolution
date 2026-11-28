@@ -518,13 +518,14 @@ def test_classify_and_plan_all_four_categories_and_fixtures():
     assert not p_limbus.need_hud and not p_limbus.need_dual_hud
     assert p_limbus.system_prompt_type == "knowledge"
 
-    # 3. BV1wZ1sz6ECD -> KNOWLEDGE
+    # 3. BV1wZ1sz6ECD (duration=620 > 600s) -> KNOWLEDGE，长知识片升级为 12 帧覆盖全片
     b_sci = _fixture_bv1wz1sz6ecd()
     p_sci = classify_and_plan(b_sci)
     assert p_sci.category == ContentCategory.KNOWLEDGE, p_sci
     assert p_sci.mode == ProcessingMode.HYBRID
     assert p_sci.stream_purpose == StreamPurpose.FAST_720P
     assert p_sci.prefer_videoshot is True
+    assert p_sci.target_frame_count == 12, p_sci.target_frame_count
     assert p_sci.include_comment_images is False
 
     # 4. BV1reW66yEVZ -> KNOWLEDGE（含评论附图）

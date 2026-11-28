@@ -14,9 +14,12 @@ from dataclasses import dataclass, field
 
 from core.models import CleanedVideoBundle
 
-# 追问自然语言识别正则（避免过于宽泛的裸“多少”，覆盖单视频追问与双视频对比）
+# 追问自然语言识别正则（避免过于宽泛的裸“多少”，覆盖单视频追问、细节复核与双视频对比）
 FOLLOWUP_PATTERN = re.compile(
-    r"(?:刚才|刚刚|上[个一]个?视频|这个视频|那条视频|视频[里中上的]|置顶|轴|配置|练度|台词|字幕|发布时间|UP主|up主|讲了什么|说了什么|怎么打|对比|区别|哪个好|两个视频|上一个和这个)"
+    r"(?:刚才|刚刚|上[个一]个?视频|这个视频|那条视频|视频[里中上的]|置顶|轴|配置|练度|台词|字幕|发布时间|"
+    r"UP主|up主|讲了什么|说了什么|怎么打|对比|区别|哪个好|两个视频|上一个和这个|"
+    r"截图|截一帧|看[一下]*图|看[一下]*帧|认一下|看清|放大|原图|表格|榜单|价格|参数|数据|"
+    r"这[几个些]|那[几个些]|里面|原话|第几分|几分几秒|详细说说|展开说说|怎么看|怎看|靠谱吗|真的吗|总结)"
 )
 
 COMPARISON_PATTERN = re.compile(
@@ -110,12 +113,26 @@ class SessionStore:
             return None
         return records[0]
 
-    def is_followup_message(self, umo: str, text: str) -> bool:
-        """检查当前消息是否为针对会话内最近视频的自然追问。"""
+    def is_followup_message(
+        self,
+        umo: str,
+        text: str,
+        *,
+        has_reply: bool = False,
+        reply_window_seconds: float = 600.0,
+    ) -> bool:
+        """检查当前消息是否为针对会话内最近视频的自然追问。
+
+        - 若用户引用了最近 10 分钟内发出的视频回复（`has_reply=True`），自动视为视频追问；
+        - 否则按 `FOLLOWUP_PATTERN` 匹配自然追问词。
+        """
         if not text or text.strip().startswith("/"):
             return False
-        if not self.get(umo):
+        latest = self.get(umo)
+        if not latest:
             return False
+        if has_reply and (time.monotonic() - latest.created_at) <= max(1.0, float(reply_window_seconds)):
+            return True
         return bool(FOLLOWUP_PATTERN.search(text))
 
     @staticmethod
@@ -175,6 +192,8 @@ class SessionStore:
             "如需核实具体时间点的画面或局部细节，可调用 `bilibili_frame` 工具；"
             "如需核对字幕/口播原话，可调用 `bilibili_transcript` 工具；"
             "如需查询该 UP 主主页信息、近期投稿或按昵称检索相关 UP 主，可调用 `bilibili_up` 工具。"
+            "注意：若消息中出现“Image unavailable”或引用图片加载失败，通常是群聊图片/文转图附件下载失败，"
+            "严禁凭空编造表格或图片内容；如需查看视频高清画面，请直接调用 `bilibili_frame` 工具。"
         )
 
         if len(records) >= 2 and self.is_comparison_message(user_question):

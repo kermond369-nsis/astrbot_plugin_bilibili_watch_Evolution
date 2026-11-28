@@ -102,15 +102,57 @@ def _is_substantial_image(img: CommentImage) -> bool:
     return width_ok and height_ok
 
 
+INFORMATIVE_IMAGE_KEYWORDS: tuple[str, ...] = (
+    "配置", "参数", "价格", "报价", "榜单", "排名", "评分", "测试", "实测", "跑分",
+    "对比", "数据", "图表", "表格", "规格", "架构", "显存", "功率", "功耗", "温度",
+    "帧率", "代码", "截图", "面板", "练度", "配装", "专武", "星级", "作业", "文字轴",
+    "时间轴", "轴图", "起手", "选牌", "循环", "留费", "凹点", "一刀", "两刀", "总力战",
+    "大决战", "汇总", "总结", "整理", "拆解", "原理", "评测", "测评", "清单", "教程",
+    "模型", "版本", "攻略", "补充", "勘误", "纠正", "参考", "详见", "原图",
+)
+
+_IMAGE_METRIC_RE = re.compile(
+    r"(?:[¥$￥]\s*\d|\d+(?:\.\d+)?\s*(?:gb|tb|mb|kb|w|hz|khz|mhz|ghz|fps|ms|%|元|万|块|层|阶|星|分)|专[一二三123])",
+    re.IGNORECASE,
+)
+
+
+def is_informative_comment_for_image(comment: RawComment, img: CommentImage) -> bool:
+    """判断非置顶评论附图是否携带实质信息（屏蔽热评纯表情包/玩梗/AI 换脸图）。"""
+    if comment.pinned or img.pinned:
+        return True
+
+    text = (comment.content or "").strip()
+    # 纯图无文字或极短玩梗评论在 B 站热评区几乎全是表情包/梗图
+    if len(text) < 8:
+        return False
+
+    lowered = text.lower()
+    has_kw = any(kw in lowered for kw in INFORMATIVE_IMAGE_KEYWORDS)
+    has_tc = bool(TIMECODE_RE.search(text))
+    has_metric = bool(_IMAGE_METRIC_RE.search(text))
+    if not (has_kw or has_tc or has_metric):
+        return False
+
+    # 接近 1:1 正方形且文案很短的通常是高分辨率梗图/表情包，要求命中明确数据/榜单/配装词
+    if img.width > 0 and img.height > 0:
+        ratio = img.width / max(1, img.height)
+        if 0.78 <= ratio <= 1.28 and len(text) < 16 and not (has_tc or has_metric):
+            return False
+
+    return True
+
+
 def select_comment_images(
     raw_comments: Sequence[RawComment],
     max_images: int = 6,
 ) -> list[CommentImage]:
-    """精选评论区高价值附带图片（置顶最高优先，其次高赞大图，按 URL 去重）。
+    """精选评论区高价值附带图片（置顶最高优先，其次带实质信息的高赞大图，按 URL 去重）。
 
     规则：
-    1. 优先采集所有 `pinned=True` 评论中的有效大图（如 UP 主置顶练度/配装截图）；
-    2. 剩余名额从 `like >= 10` 的非置顶评论按点赞降序采集有效大图；
+    1. 优先采集所有 `pinned=True` 评论中的有效大图（如 UP 主置顶练度/配装截图，纯图也保留）；
+    2. 剩余名额从 `like >= 10` 且正文含实质信息线索（参数/榜单/配装/时间轴/数据等）的非置顶评论
+       按点赞降序采集有效大图，自动过滤热评区纯表情包/梗图/AI 换脸图；
     3. 过滤已知分辨率小于 `400×300` 的小表情包/贴纸（未知尺寸 0 放行）；
     4. 按归一化 URL 去重，最多返回 `max_images` 张。
     """
@@ -120,11 +162,13 @@ def select_comment_images(
     selected: list[CommentImage] = []
     seen_urls: set[str] = set()
 
-    def collect_from(comment: RawComment) -> None:
+    def collect_from(comment: RawComment, *, require_informative: bool = False) -> None:
         for img in comment.pictures or ():
             if len(selected) >= max_images:
                 return
             if not _is_substantial_image(img):
+                continue
+            if require_informative and not is_informative_comment_for_image(comment, img):
                 continue
             norm_url = _normalize_image_url(img.url)
             if not norm_url or norm_url in seen_urls:
@@ -140,21 +184,21 @@ def select_comment_images(
                 )
             )
 
-    # 1. 置顶评论附带图绝对优先
+    # 1. 置顶评论附带图绝对优先（不要求文字）
     for comment in raw_comments:
         if comment.pinned:
-            collect_from(comment)
+            collect_from(comment, require_informative=False)
             if len(selected) >= max_images:
                 return selected
 
-    # 2. 其余高赞评论（like >= 10）按点赞降序补充
+    # 2. 其余高赞评论（like >= 10）仅在正文具实质信息线索时补充，避免梗图污染视觉拼板
     high_like_comments = sorted(
         (c for c in raw_comments if not c.pinned and c.like >= 10 and c.pictures),
         key=lambda c: c.like,
         reverse=True,
     )
     for comment in high_like_comments:
-        collect_from(comment)
+        collect_from(comment, require_informative=True)
         if len(selected) >= max_images:
             break
 
@@ -308,7 +352,9 @@ __all__ = [
     "AXIS_KEYWORDS",
     "REQUEST_PATTERNS",
     "AI_ADDRESS",
+    "INFORMATIVE_IMAGE_KEYWORDS",
     "clean_comments",
+    "is_informative_comment_for_image",
     "select_comment_images",
     "extract_linked_bvids",
     "mine_axis_comments",

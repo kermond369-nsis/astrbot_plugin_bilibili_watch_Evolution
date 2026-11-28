@@ -328,6 +328,36 @@ def test_comments_images_linked_bvids_and_axis_mining():
     assert selected_imgs[5].url == "https://i0.hdslb.com/bfs/new_dyn/extra_chart.jpg"
     assert not selected_imgs[5].pinned and selected_imgs[5].like == 80
 
+    # v2.0.1：高赞热评纯梗图/空文案/AI换脸应被过滤，含榜单/参数正文的高赞图保留，纯图置顶始终保留
+    meme_vs_data_comments = [
+        RawComment(
+            uname="梗图党A",
+            content="哈哈哈哈笑死我了",
+            like=999,
+            pictures=[CommentImage(url="https://i0.hdslb.com/bfs/meme_1.jpg", width=1080, height=1080)],
+        ),
+        RawComment(
+            uname="空文案图党",
+            content="",
+            like=888,
+            pictures=[CommentImage(url="https://i0.hdslb.com/bfs/meme_2.jpg", width=1920, height=1080)],
+        ),
+        RawComment(
+            uname="AI换脸恶搞",
+            content="元宝AI把老弟换成帅哥了真离谱",
+            like=777,
+            pictures=[CommentImage(url="https://i0.hdslb.com/bfs/meme_3.jpg", width=1920, height=1080)],
+        ),
+        RawComment(
+            uname="榜单课代表",
+            content="附上AI无限竞技场最新模型排名榜单截图，GPT-6.2 排第 20 名",
+            like=120,
+            pictures=[CommentImage(url="https://i0.hdslb.com/bfs/real_rank.png", width=1400, height=800)],
+        ),
+    ]
+    filtered_imgs = select_comment_images(meme_vs_data_comments, max_images=6)
+    assert [img.url for img in filtered_imgs] == ["https://i0.hdslb.com/bfs/real_rank.png"], filtered_imgs
+
     # extract_linked_bvids：提取关联 BV 号，自动排除自身 meta.bvid 与 base64 噪音
     meta = RawVideoMeta(
         bvid="BV14KWC6hE9y",

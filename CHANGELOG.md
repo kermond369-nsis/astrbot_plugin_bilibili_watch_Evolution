@@ -4,6 +4,21 @@
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-11-28
+
+基于线上生产日志实测反馈的 4 项精准识别与追问体验修复：
+
+### 修复与优化
+
+- **长知识/评测视频 720P 清晰帧增强（`core/profiles/classifier.py`、`core/engine/orchestrator.py`、`core/vision/cache.py`）**：
+  - 超过 10 分钟（`> 600s`）的 `KNOWLEDGE` 视频自动扩展至 12 帧（2 张 3×2 联表）覆盖全片首中尾，并并发 HTTP Range-Seek 抽取 720P 清晰帧替代低清 `480×270` 雪碧图（失败自动回退雪碧图），显著提升参数表/价格/代码小字 OCR 准确率；同时写入 `sharp_meta.json` 供 `bilibili_frame` 缓存优先复用。
+- **热评表情包/梗图过滤（`core/ingest/comments.py`）**：
+  - UP 主置顶评论附图继续无条件高优收录；非置顶高赞评论附图增加 `is_informative_comment_for_image` 实质信息门控（须正文含参数/榜单/配置/时间轴/数据等线索），屏蔽热评纯表情包与 AI 换脸梗图污染视觉拼板。
+- **视觉子代理自动优先声明 `image` 模态的模型 + 全链路日志（`core/engine/subagent.py`）**：
+  - 未显式配置 `vision_provider_id` 且默认对话模型未声明 `image` 模态时，自动从已启用的 Chat Provider 中择优挑选视觉模型（规避 `openai_responses` + `hy4-flash` 误配）；补齐每次子代理调用的实际模型、图片数、重试轮次、字数与耗时 `INFO` 日志。
+- **引用回复自动追问与防幻觉约束（`core/engine/session.py`、`core/bot/triggers.py`）**：
+  - 扩充追问关键词覆盖「截图/认一下/这些/表格/榜单/价格/参数/怎么看」等高频追问；识别消息中的 `Reply` 引用组件，在最近 10 分钟看过视频时自动注入视频笔记与 `bilibili_frame` 工具提示，并明确约束遇到 `Image unavailable` 严禁凭空编造图表。
+
 ## [2.0.0] - 2026-11-28
 
 本版完成插件自 1.0 以来的首次全面架构重构：**七分区高内聚模块化设计**（`core/{bili,ingest,vision,profiles,engine,bot,web}`），将 `main.py` 精简为约 250 行薄装配层，彻底解决实测中发现的游戏杂谈误判、科技/规范类图文漏看图、游戏顶栏技能名/BOSS 血量与底栏费用遮挡、置顶练度配装图丢失、商单广告污染摘要与长请求超时碰撞等核心痛点。插件 ID、26 项配置键、数据目录与 12 个 Web API 路由保持 100% 向后兼容。
