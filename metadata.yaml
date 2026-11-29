@@ -4,12 +4,12 @@ short_desc: v2.0 七分区架构 B 站视频理解插件（四类画像分流 / 
 desc: >-
   采用 v2.0 七分区清晰架构（bili / ingest / vision / profiles / engine / bot / web），
   将一条 B 站链接转化为客观、结构化、可复核的内容报告：
-  四类内容画像精准分流——纯口播（speech）零帧极速总结、知识图文（knowledge）零解码雪碧图+pvdata 补图、
+  四类内容画像精准分流——纯口播（speech）零帧极速总结、知识图文（knowledge）零解码雪碧图+长片 720P 关键帧增强、
   游戏实况（gameplay）1080P30 分级取流+顶底双区事件 HUD 时间带+置顶练度配装附图、
   番剧/手书/预告/无字幕（visual_meme）720P30 快解+弹幕/PBP 高能锚点；
-  内置字幕可信度与 AI 字幕纠偏、口播商单跳过、动态时间预算与原文兜底降级、多视频会话对比，
+  内置字幕可信度与 AI 字幕纠偏、口播商单跳过、热评梗图过滤、视觉模型模态择优、动态时间预算与原文兜底降级、多视频与引用追问，
   并提供 bilibili_watch / bilibili_transcript / bilibili_frame / bilibili_up 四个 LLM 工具与可视化设置页。
-version: 2.0.1
+version: 2.0.0
 author: kermond369-nsis
 repo: https://github.com/kermond369-nsis/astrbot_plugin_bilibili_watch_Evolution
 astrbot_version: ">=4.16,<5"

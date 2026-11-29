@@ -145,8 +145,8 @@ async def tool_transcript(
             if meta and meta.cid:
                 target = meta.bvid
                 cid = meta.cid
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(f"{LOG} 按分 P 补查视频元信息失败(target={target}): {exc}")
 
     record = await plugin._run_in_pool(plugin._transcripts.get, target, cid)
 
@@ -164,8 +164,8 @@ async def tool_transcript(
                 target = meta.bvid
                 cid = meta.cid
                 record = await plugin._run_in_pool(plugin._transcripts.get, target, cid)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(f"{LOG} 按分 P 补查视频元信息失败(target={target}): {exc}")
 
     if record is None:
         return (

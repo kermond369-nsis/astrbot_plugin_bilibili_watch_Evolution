@@ -16,10 +16,25 @@ PLUGIN_DIR = Path(__file__).resolve().parent
 if str(PLUGIN_DIR) not in sys.path:
     sys.path.insert(0, str(PLUGIN_DIR))
 
-# 热重载模块刷新，防止旧字节码残留
-for _mod_name in list(sys.modules.keys()):
-    if _mod_name.startswith("core.") or _mod_name == "core":
-        sys.modules.pop(_mod_name, None)
+# 热重载模块刷新：仅清理归属本插件目录的 core 子模块，避免误伤其他插件的同名包
+_PLUGIN_ROOT_RESOLVED = PLUGIN_DIR.resolve()
+for _mod_name, _mod_obj in list(sys.modules.items()):
+    if _mod_name != "core" and not _mod_name.startswith("core."):
+        continue
+    _mod_file = getattr(_mod_obj, "__file__", None)
+    if _mod_file:
+        try:
+            if Path(_mod_file).resolve().is_relative_to(_PLUGIN_ROOT_RESOLVED):
+                sys.modules.pop(_mod_name, None)
+        except Exception:
+            continue
+    else:
+        _paths = getattr(_mod_obj, "__path__", None) or ()
+        try:
+            if any(Path(p).resolve().is_relative_to(_PLUGIN_ROOT_RESOLVED) for p in _paths):
+                sys.modules.pop(_mod_name, None)
+        except Exception:
+            continue
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
@@ -51,7 +66,7 @@ from core.vision.ffmpeg import MediaExtractor
 from core.web.api import PluginWebAPI
 
 PLUGIN_NAME = "astrbot_plugin_bilibili_watch"
-PLUGIN_VERSION = "2.0.1"  # 与 metadata.yaml 保持一致
+PLUGIN_VERSION = "2.0.0"  # 与 metadata.yaml 保持一致
 LOG = "[预知眼]"
 
 PLUGIN_DATA_DIR = Path(get_astrbot_plugin_data_path()) / PLUGIN_NAME
@@ -106,8 +121,8 @@ class BilibiliWatchPlugin(Star):
     async def terminate(self) -> None:
         try:
             self._executor.shutdown(wait=False, cancel_futures=True)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(f"{LOG} 关闭线程池时出现异常: {exc}")
         self._guard.clear()
         self._orchestrator.clear_caches()
         logger.info(f"{LOG} 插件已卸载")

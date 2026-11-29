@@ -83,8 +83,10 @@ class AppConfig:
             try:
                 file_content = cfg_path.read_text(encoding="utf-8")
                 data.update(json.loads(file_content))
-            except Exception:
-                pass
+            except Exception as exc:
+                from astrbot.api import logger
+
+                logger.warning(f"[预知眼] 读取本地 {CONFIG_FILE_NAME} 失败，已忽略并回退默认配置: {exc}")
 
         # 2. 从环境变量中覆盖 (便于 Docker -e 环境变量注入)
         env_mappings = {

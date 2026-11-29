@@ -328,7 +328,7 @@ def test_comments_images_linked_bvids_and_axis_mining():
     assert selected_imgs[5].url == "https://i0.hdslb.com/bfs/new_dyn/extra_chart.jpg"
     assert not selected_imgs[5].pinned and selected_imgs[5].like == 80
 
-    # v2.0.1：高赞热评纯梗图/空文案/AI换脸应被过滤，含榜单/参数正文的高赞图保留，纯图置顶始终保留
+    # v2.0.0：高赞热评纯梗图/空文案/AI换脸应被过滤，含榜单/参数正文的高赞图保留，纯图置顶始终保留
     meme_vs_data_comments = [
         RawComment(
             uname="梗图党A",

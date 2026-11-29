@@ -195,8 +195,8 @@ async def handle_llm_request(plugin: Any, event: Any, req: Any) -> None:
         ack_msg = getattr(plugin.cfg, "ack_template", "") or "收到链接，正在为你解析视频内容，请稍候..."
         try:
             await event.send(MessageChain([Plain(ack_msg)]))
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(f"{LOG} 发送观看回执失败(不影响主流程): {exc}")
 
     try:
         result = await plugin._orchestrator.process_video(

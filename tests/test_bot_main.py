@@ -478,7 +478,7 @@ async def test_commands():
         plugin.cfg.sessdata = "sess_demo"
         ev_st = FakeEvent("/bili状态", umo="g:2")
         res_st = [x async for x in plugin.cmd_status(ev_st)]
-        assert "v2.0.1" in res_st[0]
+        assert "v2.0.0" in res_st[0]
         assert "建议重新扫码刷新" in res_st[0]
         assert "图文混合看图: 已启用" in res_st[0]
     finally:
@@ -659,7 +659,7 @@ def test_repo_architecture_audit():
     main_path = PROJECT_ROOT / "main.py"
     main_lines = main_path.read_text(encoding="utf-8").splitlines()
     assert len(main_lines) < 350, f"main.py 行数应 < 350，实际 {len(main_lines)}"
-    assert plugin_main.PLUGIN_VERSION == "2.0.1"
+    assert plugin_main.PLUGIN_VERSION == "2.0.0"
 
     legacy_prefixes = (
         "core.client",

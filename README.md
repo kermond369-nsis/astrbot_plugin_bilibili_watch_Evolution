@@ -111,13 +111,13 @@
 
 | 项 | 要求 | 说明 |
 | --- | --- | --- |
-| AstrBot | `>=4.16,<5` | 核心功能在 **4.29.1** 实测通过；可视化设置页按 Plugin Views 文档实现，需要支持 `views/` 与 `register_web_api` 的版本 |
+| AstrBot | `>=4.16,<5` | 核心功能在 **4.29.4** 实测通过；可视化设置页按 Plugin Views 文档实现，需要支持 `views/` 与 `register_web_api` 的版本 |
 | Python | 3.10+ | 使用 AstrBot 自带运行环境即可 |
 | 消息平台 | OneBot v11（`aiocqhttp`） | 依赖 QQ 小程序卡片/引用回复的解析 |
 | 网络 | 可访问 B 站 API | 中国大陆网络通常无需代理 |
-| ffmpeg | 可选（完整视觉与 ASR 必需） | 可装系统包，或用配置项指定绝对路径；`speech` 与 `knowledge`（雪碧图）路线不依赖 ffmpeg |
-| Pillow | 随 AstrBot 提供 | 用于场景联表 / 顶底双带 HUD / 评论配装图板合成（延迟导入，缺失时退回散帧） |
-| qrcode | 可选（`requirements.txt` 自动安装） | 本地渲染登录二维码；缺失时设置页/指令只显示登录链接 |
+| ffmpeg | 可选（完整视觉与 ASR 必需） | 可装系统包，或用配置项指定绝对路径；`speech` 与 10 分钟内 `knowledge`（雪碧图）路线不依赖 ffmpeg |
+| Pillow | `requirements.txt` 自动安装 | 用于场景联表 / 顶底双带 HUD / 评论配装图板合成（延迟导入，缺失时退回散帧） |
+| qrcode | `requirements.txt` 自动安装 | 本地渲染登录二维码；缺失时设置页/指令只显示登录链接 |
 
 ---
 
@@ -327,9 +327,9 @@ Added llm tool: bilibili_up
 
 | 工具名 | 用途 | 关键参数 |
 | --- | --- | --- |
-| `bilibili_watch` | 完整观看并提炼 B 站视频内容报告 | `url_or_bvid`、`question`（可选重点提问与时间点） |
-| `bilibili_transcript` | 按关键词或时间段检索当前会话/多 P 原文缓存 | `keyword`、`start_time`、`end_time`、`bvid` |
-| `bilibili_frame` | 按单时间点或时间区间精查 1080P 画面或直接发图 | `time`、`end_time`、`region`（`none`/`top`/`bottom`/`center`/`left`/`right`）、`send_to_chat` |
+| `bilibili_watch` | 完整观看并提炼 B 站视频内容报告 | `bvid`（BV/av 号或链接）、`question`（可选重点提问与时间点） |
+| `bilibili_transcript` | 按关键词或时间段检索当前会话/多 P 原文缓存 | `keyword`、`start`、`end`、`bvid`、`limit` |
+| `bilibili_frame` | 按单时间点或时间区间精查 1080P 画面或直接发图 | `time_point`、`bvid`、`end_time`、`region`（`auto`/`none`/`top`/`bottom`/`center`/`left`/`right`）、`send_to_chat` |
 | `bilibili_up` | 查询 B 站 UP 主资料、粉丝数、简介与近期投稿 | `query`（UID / 空间链接 / 昵称） |
 
 ### 四类内容画像与交付风格
@@ -337,7 +337,7 @@ Added llm tool: bilibili_up
 | 画像（`ContentCategory`） | 典型视频 | 取流与画面策略 | 典型耗时 |
 | --- | --- | --- | --- |
 | `speech` | 纯口播、播客、访谈、纯讲授课程 | `AUDIO_ONLY`（仅需 ASR 时），**0 帧纯文本** | 3–8 秒 |
-| `knowledge` | 科技资讯、代码演示、PPT、硬件评测、游戏杂谈 | 优先**零解码雪碧图 + `pvdata`**（无雪碧图时回退 `FAST_720P`）+ 字幕 | 5–12 秒 |
+| `knowledge` | 科技资讯、代码演示、PPT、硬件评测、游戏杂谈 | 优先**零解码雪碧图 + `pvdata`**；超过 10 分钟自动扩至 12 帧并并发 720P Range-Seek 清晰帧增强 | 5–20 秒 |
 | `gameplay` | 实机对局、总力战/深渊攻略、凹轴作业 | **`SHARP_1080P30`** + 顶底双区事件 HUD + UP 主置顶配装附图拼板 | 15–40 秒 |
 | `visual_meme` | 番剧、手书、MAD、预告片、无字幕或字幕被剥离 | **`FAST_720P`** 快解场景联表 + 弹幕/PBP 高能锚点 | 10–25 秒 |
 

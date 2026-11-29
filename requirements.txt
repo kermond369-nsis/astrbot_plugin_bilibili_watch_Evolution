@@ -1,3 +1,5 @@
 # AstrBot 安装插件时会自动安装本文件中的依赖。
+# Pillow 用于合成场景联表、游戏双带 HUD 与评论配装附图拼板。
+Pillow>=9.0
 # qrcode 用于本地渲染扫码登录二维码（含 qrcode_key 的链接不经过第三方服务）。
 qrcode>=7.4

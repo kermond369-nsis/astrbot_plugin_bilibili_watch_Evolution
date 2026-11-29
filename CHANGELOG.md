@@ -4,24 +4,9 @@
 
 ## [Unreleased]
 
-## [2.0.1] - 2026-11-28
+## [2.0.0] - 2026-11-30
 
-基于线上生产日志实测反馈的 4 项精准识别与追问体验修复：
-
-### 修复与优化
-
-- **长知识/评测视频 720P 清晰帧增强（`core/profiles/classifier.py`、`core/engine/orchestrator.py`、`core/vision/cache.py`）**：
-  - 超过 10 分钟（`> 600s`）的 `KNOWLEDGE` 视频自动扩展至 12 帧（2 张 3×2 联表）覆盖全片首中尾，并并发 HTTP Range-Seek 抽取 720P 清晰帧替代低清 `480×270` 雪碧图（失败自动回退雪碧图），显著提升参数表/价格/代码小字 OCR 准确率；同时写入 `sharp_meta.json` 供 `bilibili_frame` 缓存优先复用。
-- **热评表情包/梗图过滤（`core/ingest/comments.py`）**：
-  - UP 主置顶评论附图继续无条件高优收录；非置顶高赞评论附图增加 `is_informative_comment_for_image` 实质信息门控（须正文含参数/榜单/配置/时间轴/数据等线索），屏蔽热评纯表情包与 AI 换脸梗图污染视觉拼板。
-- **视觉子代理自动优先声明 `image` 模态的模型 + 全链路日志（`core/engine/subagent.py`）**：
-  - 未显式配置 `vision_provider_id` 且默认对话模型未声明 `image` 模态时，自动从已启用的 Chat Provider 中择优挑选视觉模型（规避 `openai_responses` + `hy4-flash` 误配）；补齐每次子代理调用的实际模型、图片数、重试轮次、字数与耗时 `INFO` 日志。
-- **引用回复自动追问与防幻觉约束（`core/engine/session.py`、`core/bot/triggers.py`）**：
-  - 扩充追问关键词覆盖「截图/认一下/这些/表格/榜单/价格/参数/怎么看」等高频追问；识别消息中的 `Reply` 引用组件，在最近 10 分钟看过视频时自动注入视频笔记与 `bilibili_frame` 工具提示，并明确约束遇到 `Image unavailable` 严禁凭空编造图表。
-
-## [2.0.0] - 2026-11-28
-
-本版完成插件自 1.0 以来的首次全面架构重构：**七分区高内聚模块化设计**（`core/{bili,ingest,vision,profiles,engine,bot,web}`），将 `main.py` 精简为约 250 行薄装配层，彻底解决实测中发现的游戏杂谈误判、科技/规范类图文漏看图、游戏顶栏技能名/BOSS 血量与底栏费用遮挡、置顶练度配装图丢失、商单广告污染摘要与长请求超时碰撞等核心痛点。插件 ID、26 项配置键、数据目录与 12 个 Web API 路由保持 100% 向后兼容。
+本版完成插件自 1.0 以来的首次全面架构重构：**七分区高内聚模块化设计**（`core/{bili,ingest,vision,profiles,engine,bot,web}`），将 `main.py` 精简为约 265 行薄装配层，彻底解决实测中发现的游戏杂谈误判、科技/规范类图文漏看图、长评测视频小字模糊、热评梗图污染拼板、游戏顶栏技能名/BOSS 血量与底栏费用遮挡、置顶练度配装图丢失、商单广告污染摘要、引用追问漏触与长请求超时碰撞等核心痛点。插件 ID、26 项配置键、数据目录与 12 个 Web API 路由保持 100% 向后兼容。
 
 ### 架构重构
 
@@ -31,33 +16,38 @@
   - `core/vision/`（视觉采样、雪碧图、游戏双带 HUD 与拼图）：`ffmpeg.py`、`videoshot.py`、`selector.py`、`gameplay_hud.py`、`compositor.py`、`cache.py`；
   - `core/profiles/`（四类内容画像与提示词引擎）：`base.py`、`classifier.py`、`registry.py`、`prompts.py`；
   - `core/engine/`（编排引擎、频控、多视频会话、原文缓存与时间预算）：`guard.py`、`session.py`、`transcript.py`、`subagent.py`、`orchestrator.py`；
-  - `core/bot/`（AstrBot 指令、事件钩子与 4 个 LLM 工具）：`commands.py`、`tools.py`、`events.py`、`delivery.py`；
+  - `core/bot/`（AstrBot 指令、事件钩子与 4 个 LLM 工具）：`commands.py`、`tools.py`、`triggers.py`；
   - `core/web/`（可视化设置页 12 个 Web API 与配置规格校验）：`api.py`、`spec.py`、`cache.py`、`http.py`；
-  - `main.py` 由约 1,926 行精简至 ~250 行纯入口胶水层，职责清晰、易于单测与扩展。
+  - `main.py` 由约 1,926 行精简至 ~265 行纯入口胶水层，热重载仅清理归属本插件目录的 `core` 子模块，杜绝干扰其他插件。
 
 ### 新增
 
 - **四类内容画像精准分流（`ContentCategory`）**：
   - `SPEECH`（纯口播/播客/访谈）：0 帧纯文本极速总结；
-  - `KNOWLEDGE`（科技/科普/新闻/教程/评测/游戏杂谈）：字幕 + 零解码原生雪碧图（`videoshot` + `pvdata`）轻量看图；
+  - `KNOWLEDGE`（科技/科普/新闻/教程/评测/游戏杂谈）：字幕 + 零解码原生雪碧图（`videoshot` + `pvdata`）；超过 10 分钟（`> 600s`）自动扩展至 12 帧并并发 HTTP Range-Seek 抽取 720P 清晰帧（落盘 `sharp_meta.json` 供 `bilibili_frame` 缓存优先复用），显著提升参数表/价格/代码小字 OCR 准确率；
   - `GAMEPLAY`（实机对局/流程攻略/凹轴）：`SHARP_1080P30` 分级取流 + 顶底双区事件 HUD + 置顶练度配装附图拼板；
   - `VISUAL_MEME`（番剧/手书/MAD/预告/无字幕或字幕被剥离）：`FAST_720P` 快解 + 弹幕/PBP 高能锚点。
 - **分级 DASH 取流与 B 站分区映射（`core/bili/`）**：
   - 新增 `StreamPurpose`（`SHARP_1080P30` / `FAST_720P` / `AUDIO_ONLY`），游戏实况精准选 1080P ≤30fps 低码率 AVC（避开高码率 60fps/4K），普通视觉走 720P/480P 快解，同时正确处理竖屏分辨率（如 `1080×1920` / `720×1280`）；
-  - 新增 `core/bili/tid_map.py`，将 B 站 `tid` / `tid_v2` 完整映射为中文分区名，解决部分接口 `tname` 为空导致分类信号缺失的问题。
+  - 新增 `core/bili/tid_map.py`，将 B 站 `tid` / `tid_v2` 完整映射为中文分区名，解决部分接口 `tname` 为空导致分类信号缺失的问题；
+  - 升级高能进度条接口至 2026 `r=loader` 协议并静默处理无曲线视频的 HTTP 404。
 - **雪碧图 `pvdata` 二进制解析与黑尾回扫（`core/vision/videoshot.py`）**：
   - 实现 `parse_pvdata_timestamps()`（大端 `>H` 无符号 16 位解包与重复前导 `[0, 0]` 归一化），在 `index` 缺失时自动拉取 `pvdata_url` 获取精确帧时间；无时间索引时自动回扫过滤尾部空白格。
-- **评论置顶配装图拼板与关联视频号（`core/ingest/comments.py` + `core/vision/compositor.py`）**：
-  - 评论抓取提取 `pictures` 附带图片，`select_comment_images()` 优先保留 UP 主置顶大图（如 5 张 `2372×1080` 角色练度配装截图），过滤表情包/小贴纸并按 URL 去重；`compose_comment_image_board()` 将配装/参数图拼成 2×2 / 2×3 高清图板置于证据序列最前；
+- **评论置顶配装图拼板、热评梗图过滤与关联视频号（`core/ingest/comments.py` + `core/vision/compositor.py`）**：
+  - 评论抓取提取 `pictures` 附带图片，`select_comment_images()` 优先无条件保留 UP 主置顶大图（如 5 张 `2372×1080` 角色练度配装截图），非置顶高赞图引入 `is_informative_comment_for_image()` 实质信息门控，拦截热评纯表情包与 AI 换脸梗图；`compose_comment_image_board()` 将配装/参数图拼成 2×2 / 2×3 高清图板置于证据序列最前；
   - 新增 `extract_linked_bvids()`，从简介与置顶/热评提取跨视频参考 BV 号并注入提示词。
 - **游戏实况顶底双区事件 HUD（`core/vision/gameplay_hud.py` + `ffmpeg.py` + `compositor.py`）**：
   - 单次 ffmpeg 3 路输出同时裁切 480P 缩略图、24% 底栏（完整保留技能卡与费用数字圆圈，替代旧 18.5%）与 17% 顶栏（捕获顶栏技能名横幅、BOSS 血量与游戏内倒计时），缓存版本升级为 `HUD_CROP_VERSION=4` 并支持 3→2→1 路优雅降级；
   - 新增 `select_gameplay_event_frames()`（过滤加载/黑屏帧 + 时间分桶覆盖 + 顶底 UI 变化事件峰值）与 `compose_gameplay_dual_hud_sheet()`（3×6 双带拼接，每格展示顶栏+底栏）。
 - **新增 `bilibili_up` LLM 工具（共 4 工具）**：
   - 与 `bilibili_watch`、`bilibili_transcript`、`bilibili_frame` 协同，主模型可在对话中直接查询 UP 主资料、粉丝数与近期投稿；交付提示词同步显式引导调用全部工具。
-- **动态时间预算与原文兜底降级（`TimeBudget` + `SubagentRunner`）**：
+- **动态时间预算、视觉模态择优与原文兜底降级（`TimeBudget` + `SubagentRunner`）**：
   - 引入单调时钟 `TimeBudget`（总预算 240s、预留主模型 15s），动态计算子代理调用超时避免撞上 AstrBot 300s 工具硬超时；
+  - 未显式配置 `vision_provider_id` 且默认对话模型未声明 `image` 模态时，自动从已启用 Chat Provider 中择优挑选视觉模型，并记录每次调用的模型、传图数、轮次、字数与耗时日志；
   - 图片降级优先保留 `comment_board` 与均匀分布的 `dual_hud`/`hud`；当全部视觉/子代理调用超时或失败时，自动输出结构化原文兜底摘要而非空报错；Single-Flight 全面加固 `CancelledError` / `BaseException` 清理安全。
+- **引用回复自动追问与防幻觉约束（`core/engine/session.py` + `core/bot/triggers.py`）**：
+  - 扩充追问关键词覆盖「截图/认一下/这些/表格/榜单/价格/参数/怎么看」等高频追问，并识别消息中的 `Reply` 引用组件（10 分钟内引用视频回复自动注入视频上下文）；
+  - 提示词明确约束遇群聊附件 `Image unavailable` 时严禁凭空编造图表，改为直接调用 `bilibili_frame` 查证原画。
 
 ### 改进与修复
 
